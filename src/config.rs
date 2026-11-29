@@ -9,16 +9,28 @@ pub const PORT_VARIABLE: &str = "PORT";
 /// Name of the environment variable that names the mocks file when `--mocks` is not given.
 pub const MOCKS_VARIABLE: &str = "MOCKS";
 
+/// Where the server keeps its data when neither `--data-dir` nor its variable says so,
+/// relative to the working directory.
+pub const DEFAULT_DATA_DIR: &str = "uploads";
+
+/// Name of the environment variable that names the data directory when `--data-dir` is not given.
+pub const DATA_DIR_VARIABLE: &str = "DATA_DIR";
+
+/// Name of the environment variable that does what `--no-persist` does.
+pub const NO_PERSIST_VARIABLE: &str = "NO_PERSIST";
+
 pub const USAGE: &str = "\
-Usage: mockiapi [--port <PORT>] [--mocks <FILE>] [--no-persist]
+Usage: mockiapi [--port <PORT>] [--mocks <FILE>] [--data-dir <DIR>] [--no-persist]
 
 Options:
-  -p, --port <PORT>   Port to listen on. Defaults to the PORT environment variable, then 3001.
-  -m, --mocks <FILE>  Endpoints to register at startup: a mockiapi file in JSON or YAML, or a
-                      Postman collection. Defaults to the MOCKS environment variable.
-      --no-persist    Start empty and keep endpoints in memory only. The endpoints saved by
-                      an earlier run are neither loaded nor changed.
-  -h, --help          Print this help.";
+  -p, --port <PORT>     Port to listen on. Defaults to the PORT environment variable, then 3001.
+  -m, --mocks <FILE>    Endpoints to register at startup: a mockiapi file in JSON or YAML, or a
+                        Postman collection. Defaults to the MOCKS environment variable.
+      --data-dir <DIR>  Directory the endpoints and their responses are kept in. Defaults to the
+                        DATA_DIR environment variable, then uploads in the working directory.
+      --no-persist      Start empty and keep endpoints in memory only. The endpoints saved by
+                        an earlier run are neither loaded nor changed. Also set by NO_PERSIST=true.
+  -h, --help            Print this help.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +39,8 @@ pub enum Command {
         port: u16,
         /// The file to register endpoints from before the server starts listening.
         mocks: Option<PathBuf>,
+        /// The directory the endpoints file and the responses live in.
+        data_dir: PathBuf,
         /// Whether endpoints are restored at startup and saved when they change.
         persist: bool,
     },
@@ -38,6 +52,8 @@ pub enum Command {
 pub struct Environment {
     pub port: Option<String>,
     pub mocks: Option<String>,
+    pub data_dir: Option<String>,
+    pub no_persist: Option<String>,
 }
 
 impl Environment {
@@ -45,6 +61,8 @@ impl Environment {
         Self {
             port: std::env::var(PORT_VARIABLE).ok(),
             mocks: std::env::var(MOCKS_VARIABLE).ok(),
+            data_dir: std::env::var(DATA_DIR_VARIABLE).ok(),
+            no_persist: std::env::var(NO_PERSIST_VARIABLE).ok(),
         }
     }
 }
@@ -58,6 +76,10 @@ pub enum ConfigError {
     MissingPortValue,
     /// `--mocks` came last, with nothing after it.
     MissingMocksValue,
+    /// `--data-dir` came last, with nothing after it.
+    MissingDataDirValue,
+    /// The value of the `NO_PERSIST` variable is neither a yes nor a no.
+    InvalidNoPersist(String),
     UnknownArgument(String),
 }
 
@@ -71,6 +93,12 @@ impl fmt::Display for ConfigError {
             ConfigError::MissingMocksValue => {
                 write!(formatter, "--mocks needs a file, for example --mocks mocks.yaml")
             }
+            ConfigError::MissingDataDirValue => {
+                write!(formatter, "--data-dir needs a directory, for example --data-dir /var/lib/mockiapi")
+            }
+            ConfigError::InvalidNoPersist(value) => {
+                write!(formatter, "'{value}' is not a value for {NO_PERSIST_VARIABLE}: use true or false")
+            }
             ConfigError::UnknownArgument(argument) => write!(formatter, "unknown argument '{argument}'"),
         }
     }
@@ -83,7 +111,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
     let mut arguments = arguments.into_iter();
     let mut requested_port = None;
     let mut requested_mocks = None;
-    let mut persist = true;
+    let mut requested_data_dir = None;
+    let mut no_persist = false;
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -94,12 +123,17 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
             "-m" | "--mocks" => {
                 requested_mocks = Some(arguments.next().ok_or(ConfigError::MissingMocksValue)?);
             }
-            "--no-persist" => persist = false,
+            "--data-dir" => {
+                requested_data_dir = Some(arguments.next().ok_or(ConfigError::MissingDataDirValue)?);
+            }
+            "--no-persist" => no_persist = true,
             other => {
                 if let Some(value) = other.strip_prefix("--port=") {
                     requested_port = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--mocks=") {
                     requested_mocks = Some(value.to_string());
+                } else if let Some(value) = other.strip_prefix("--data-dir=") {
+                    requested_data_dir = Some(value.to_string());
                 } else {
                     return Err(ConfigError::UnknownArgument(argument));
                 }
@@ -116,8 +150,23 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .or(environment.mocks)
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from);
+    let data_dir = requested_data_dir
+        .or(environment.data_dir)
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+    let persist = !(no_persist || parse_no_persist(environment.no_persist.as_deref().unwrap_or_default())?);
 
-    Ok(Command::Serve { port, mocks, persist })
+    Ok(Command::Serve { port, mocks, data_dir, persist })
+}
+
+/// Reads the variable that stands for `--no-persist`. Empty counts as not set.
+fn parse_no_persist(value: &str) -> Result<bool, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "" | "0" | "false" | "no" => Ok(false),
+        _ => Err(ConfigError::InvalidNoPersist(value.to_string())),
+    }
 }
 
 fn parse_port(value: &str) -> Result<u16, ConfigError> {
@@ -148,17 +197,96 @@ mod tests {
         let environment = Environment {
             port: port_variable.map(str::to_string),
             mocks: mocks_variable.map(str::to_string),
+            ..Environment::default()
         };
 
         parse(arguments, environment)
     }
 
+    /// The command line and the variables of the data directory and of `--no-persist`.
+    fn parsed_for_data(
+        arguments: &[&str],
+        data_dir_variable: Option<&str>,
+        no_persist_variable: Option<&str>,
+    ) -> Result<Command, ConfigError> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.to_string());
+        let environment = Environment {
+            data_dir: data_dir_variable.map(str::to_string),
+            no_persist: no_persist_variable.map(str::to_string),
+            ..Environment::default()
+        };
+
+        parse(arguments, environment)
+    }
+
+    fn serving(port: u16, mocks: Option<&str>, data_dir: &str, persist: bool) -> Result<Command, ConfigError> {
+        Ok(Command::Serve { port, mocks: mocks.map(PathBuf::from), data_dir: PathBuf::from(data_dir), persist })
+    }
+
     fn serve(port: u16) -> Result<Command, ConfigError> {
-        Ok(Command::Serve { port, mocks: None, persist: true })
+        serving(port, None, DEFAULT_DATA_DIR, true)
     }
 
     fn serve_with_mocks(file: &str) -> Result<Command, ConfigError> {
-        Ok(Command::Serve { port: DEFAULT_PORT, mocks: Some(PathBuf::from(file)), persist: true })
+        serving(DEFAULT_PORT, Some(file), DEFAULT_DATA_DIR, true)
+    }
+
+    fn serve_in(data_dir: &str) -> Result<Command, ConfigError> {
+        serving(DEFAULT_PORT, None, data_dir, true)
+    }
+
+    fn serve_in_memory() -> Result<Command, ConfigError> {
+        serving(DEFAULT_PORT, None, DEFAULT_DATA_DIR, false)
+    }
+
+    #[test]
+    fn reads_the_data_directory_from_the_argument_in_every_spelling() {
+        assert_eq!(parsed_for_data(&["--data-dir", "/var/mocks"], None, None), serve_in("/var/mocks"));
+        assert_eq!(parsed_for_data(&["--data-dir=/var/mocks"], None, None), serve_in("/var/mocks"));
+    }
+
+    #[test]
+    fn reads_the_data_directory_from_the_variable_and_the_argument_wins() {
+        assert_eq!(parsed_for_data(&[], Some("/from/variable"), None), serve_in("/from/variable"));
+        assert_eq!(
+            parsed_for_data(&["--data-dir", "/from/argument"], Some("/from/variable"), None),
+            serve_in("/from/argument")
+        );
+    }
+
+    #[test]
+    fn keeps_its_data_in_uploads_when_nothing_names_a_directory() {
+        assert_eq!(parsed_for_data(&[], None, None), serve_in(DEFAULT_DATA_DIR));
+        assert_eq!(parsed_for_data(&[], Some(""), None), serve_in(DEFAULT_DATA_DIR));
+        assert_eq!(parsed_for_data(&[], Some("  "), None), serve_in(DEFAULT_DATA_DIR));
+    }
+
+    #[test]
+    fn refuses_a_data_directory_argument_without_a_value() {
+        assert_eq!(parsed_for_data(&["--data-dir"], None, None), Err(ConfigError::MissingDataDirValue));
+    }
+
+    #[test]
+    fn variable_keeps_endpoints_in_memory_the_way_the_argument_does() {
+        for value in ["1", "true", "TRUE", "yes", " true "] {
+            assert_eq!(parsed_for_data(&[], None, Some(value)), serve_in_memory(), "{value}");
+        }
+
+        for value in ["", "0", "false", "no"] {
+            assert_eq!(parsed_for_data(&[], None, Some(value)), serve_in(DEFAULT_DATA_DIR), "{value}");
+        }
+
+        assert_eq!(parsed_for_data(&["--no-persist"], None, Some("false")), serve_in_memory());
+    }
+
+    #[test]
+    fn refuses_a_no_persist_variable_that_is_neither_yes_nor_no() {
+        assert_eq!(
+            parsed_for_data(&[], None, Some("maybe")),
+            Err(ConfigError::InvalidNoPersist("maybe".to_string()))
+        );
     }
 
     #[test]
@@ -182,7 +310,7 @@ mod tests {
     fn reads_the_port_and_the_mocks_file_together() {
         assert_eq!(
             parsed(&["--port", "8080", "--mocks", "mocks.yaml"], None),
-            Ok(Command::Serve { port: 8080, mocks: Some(PathBuf::from("mocks.yaml")), persist: true })
+            serving(8080, Some("mocks.yaml"), DEFAULT_DATA_DIR, true)
         );
     }
 
@@ -193,14 +321,8 @@ mod tests {
 
     #[test]
     fn endpoints_are_kept_unless_the_command_line_says_otherwise() {
-        assert_eq!(
-            parsed(&["--no-persist"], None),
-            Ok(Command::Serve { port: DEFAULT_PORT, mocks: None, persist: false })
-        );
-        assert_eq!(
-            parsed(&["--port", "8080", "--no-persist"], None),
-            Ok(Command::Serve { port: 8080, mocks: None, persist: false })
-        );
+        assert_eq!(parsed(&["--no-persist"], None), serve_in_memory());
+        assert_eq!(parsed(&["--port", "8080", "--no-persist"], None), serving(8080, None, DEFAULT_DATA_DIR, false));
     }
 
     #[test]

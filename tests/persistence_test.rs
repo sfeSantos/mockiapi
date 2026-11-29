@@ -7,24 +7,30 @@ use warp::{Filter, Rejection, Reply};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::models::Endpoints;
-use mockiapi::persistence::{self, PersistenceError, Restored};
+use mockiapi::persistence::{self, PersistenceError, Restored, ENDPOINTS_FILE};
 use mockiapi::routes::{admin_routes, mock_routes};
 
 const BOUNDARY: &str = "mockiapi-test-boundary";
 const GRAPHQL_MOCK: &str = r#"{ "query": { "getUser": { "data": { "id": "123", "name": "John Doe" } } } }"#;
 const BOOK_CALL: &str = r#"{ "service": "Books", "rpc": "GetBook", "request": {} }"#;
 
-/// An endpoints file of its own for a test, in a directory that starts out empty.
-fn endpoints_file(test: &str) -> PathBuf {
+/// A data directory of its own for a test, which starts out empty.
+fn data_dir(test: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("mockiapi-persistence-{}-{test}", std::process::id()));
 
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("the test directory could not be created");
 
-    directory.join("endpoints.json")
+    directory
 }
 
-/// A server over an endpoints file, built from the same filters the binary serves.
+/// The endpoints file of a test, in a data directory of its own.
+fn endpoints_file(test: &str) -> PathBuf {
+    data_dir(test).join(ENDPOINTS_FILE)
+}
+
+/// A server over an endpoints file, built from the same filters the binary serves. The
+/// directory of the file is its data directory.
 struct Server {
     endpoints: Endpoints,
     registry: Arc<GrpcRegistry>,
@@ -39,7 +45,8 @@ impl Server {
     }
 
     async fn try_start(file: &Path) -> (Self, Result<Restored, PersistenceError>) {
-        let server = Self { endpoints: Endpoints::saved_in(file), registry: Arc::new(GrpcRegistry::new()) };
+        let directory = file.parent().expect("the endpoints file has no directory");
+        let server = Self { endpoints: Endpoints::kept_in(directory), registry: Arc::new(GrpcRegistry::new()) };
         let restored = persistence::restore(&server.endpoints, &server.registry).await;
 
         (server, restored)
@@ -114,7 +121,7 @@ impl Server {
             .0
     }
 
-    /// Deletes every endpoint, which also removes their responses from `uploads/`.
+    /// Deletes every endpoint, which also removes their responses from the data directory.
     async fn clear(&self) {
         for endpoint in self.list().await {
             self.call("DELETE", &format!("/delete/{}", endpoint["id"]), "").await;
@@ -347,13 +354,13 @@ async fn file_that_cannot_be_read_is_refused_and_left_as_it_is() {
     let newer = endpoints_file("newer");
 
     std::fs::write(&file, "{ not json").unwrap();
-    std::fs::write(&newer, r#"{ "version": 2, "sets": [] }"#).unwrap();
+    std::fs::write(&newer, r#"{ "version": 3, "sets": [] }"#).unwrap();
 
     let (server, broken) = Server::try_start(&file).await;
     let (_, unknown) = Server::try_start(&newer).await;
 
     assert!(matches!(broken, Err(PersistenceError::Invalid(_))));
-    assert_eq!(unknown, Err(PersistenceError::UnknownVersion(2)));
+    assert_eq!(unknown, Err(PersistenceError::UnknownVersion(3)));
     assert!(server.endpoints.is_empty());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
 }
@@ -367,4 +374,89 @@ async fn endpoints_kept_in_memory_restore_and_save_nothing() {
 
     assert!(endpoints.saved_file().is_none());
     assert_eq!(persistence::restore(&endpoints, &registry).await, Ok(Restored::default()));
+}
+
+#[tokio::test]
+async fn responses_are_kept_in_the_data_directory_and_saved_by_name() {
+    let file = endpoints_file("directory");
+    let directory = file.parent().unwrap();
+    let (server, _) = Server::start(&file).await;
+
+    server
+        .register(&[("path", "/persist/directory"), ("methods", "GET"), ("file", r#"{"here":true}"#)])
+        .await;
+
+    let upload = server.upload_of("/persist/directory").await;
+    let saved = saved(&file);
+    let saved_name = saved["endpoints"][0]["file"].as_str().unwrap_or_default();
+
+    assert_eq!(upload.parent(), Some(directory));
+    assert_eq!(std::fs::read_to_string(&upload).unwrap(), r#"{"here":true}"#);
+    assert_eq!(saved["version"], 2);
+    assert_eq!(Some(saved_name), upload.file_name().and_then(|name| name.to_str()));
+
+    server.clear().await;
+
+    assert!(!upload.exists());
+}
+
+#[tokio::test]
+async fn data_directory_that_was_moved_gives_the_same_endpoints() {
+    let file = endpoints_file("moved-from");
+    let moved = data_dir("moved-to");
+    let (server, _) = Server::start(&file).await;
+
+    server
+        .register(&[("path", "/persist/moved/first"), ("methods", "GET"), ("file", r#"{"first":true}"#)])
+        .await;
+    server
+        .register(&[("path", "/persist/moved/second"), ("methods", "POST"), ("status_code", "201"), ("file", "[]")])
+        .await;
+
+    let paths_before = saved_paths(&file);
+
+    std::fs::remove_dir(&moved).unwrap();
+    std::fs::rename(file.parent().unwrap(), &moved).expect("the data directory could not be moved");
+
+    let (restarted, restored) = Server::start(&moved.join(ENDPOINTS_FILE)).await;
+
+    assert_eq!(restored, Restored { loaded: 2, skipped: Vec::new() });
+    assert_eq!(saved_paths(&moved.join(ENDPOINTS_FILE)), paths_before);
+    assert_eq!(restarted.get("/persist/moved/first").await, (StatusCode::OK, r#"{"first":true}"#.to_string()));
+    assert_eq!(restarted.call("POST", "/persist/moved/second", "").await, (StatusCode::CREATED, "[]".to_string()));
+    assert_eq!(restarted.upload_of("/persist/moved/first").await.parent(), Some(moved.as_path()));
+
+    restarted.clear().await;
+}
+
+#[tokio::test]
+async fn file_of_the_first_version_is_restored_and_saved_again_by_name() {
+    let file = endpoints_file("version-1");
+    let directory = file.parent().unwrap();
+    let first_version = json!({
+        "version": 1,
+        "endpoints": [
+            { "id": 5, "path": "/persist/v1", "type": "REST", "method": ["GET"], "file": "uploads/old-response.json" }
+        ]
+    });
+
+    std::fs::write(directory.join("old-response.json"), r#"{"old":true}"#).unwrap();
+    std::fs::write(&file, first_version.to_string()).unwrap();
+
+    let (server, restored) = Server::start(&file).await;
+
+    assert_eq!(restored, Restored { loaded: 1, skipped: Vec::new() });
+    assert_eq!(server.get("/persist/v1").await, (StatusCode::OK, r#"{"old":true}"#.to_string()));
+    assert_eq!(server.list().await[0]["id"], 5);
+
+    server
+        .register(&[("path", "/persist/v1/new"), ("methods", "GET"), ("file", "{}")])
+        .await;
+
+    let saved = saved(&file);
+
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["endpoints"][0]["file"], "old-response.json");
+
+    server.clear().await;
 }

@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Serialize, Serializer};
 use warp::http::Method;
 use crate::middlewares::rate_limit::RateLimiter;
 use crate::models::Endpoint;
-use crate::persistence::{self, EndpointsFile};
+use crate::config::DEFAULT_DATA_DIR;
+use crate::persistence::{self, EndpointsFile, ENDPOINTS_FILE};
 use crate::routing::pattern::{split_path_and_query, RoutePattern};
 
 /// A registered endpoint together with the pattern requests are matched against.
@@ -236,19 +237,41 @@ fn first_allowing<'store>(
 /// Requests only read it, so they share a read lock and never wait on each other. The
 /// lock is taken and released inside each method: it cannot be held across an await,
 /// which is why a blocking `RwLock` is enough.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Endpoints {
     store: Arc<RwLock<EndpointStore>>,
+    /// The directory the responses are written to, and the endpoints file with them.
+    data_dir: Arc<Path>,
     /// Where the endpoints are saved. Without it they live in memory only.
     saved: Option<Arc<EndpointsFile>>,
 }
 
+impl Default for Endpoints {
+    /// A store kept in memory, with its responses in `uploads` in the working directory.
+    fn default() -> Self {
+        Self::in_memory(DEFAULT_DATA_DIR)
+    }
+}
+
 impl Endpoints {
-    /// An empty store whose endpoints are written to `file` by [`Endpoints::save`].
+    /// An empty store whose endpoints are written to a file in `data_dir` by
+    /// [`Endpoints::save`], next to their responses.
     ///
     /// What the file already holds is not read here: see [`persistence::restore`].
-    pub fn saved_in(file: impl Into<PathBuf>) -> Self {
-        Self { store: Arc::default(), saved: Some(Arc::new(EndpointsFile::new(file))) }
+    pub fn kept_in(data_dir: impl AsRef<Path>) -> Self {
+        let file = data_dir.as_ref().join(ENDPOINTS_FILE);
+
+        Self { saved: Some(Arc::new(EndpointsFile::new(file))), ..Self::in_memory(data_dir) }
+    }
+
+    /// An empty store whose endpoints are never saved. Their responses still go to
+    /// `data_dir`, for as long as the endpoints are registered.
+    pub fn in_memory(data_dir: impl AsRef<Path>) -> Self {
+        Self { store: Arc::default(), data_dir: Arc::from(data_dir.as_ref()), saved: None }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn saved_file(&self) -> Option<&EndpointsFile> {

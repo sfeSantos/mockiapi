@@ -686,7 +686,9 @@ Nothing to set up: every endpoint you register, change or delete is saved, and t
 .: Server running at http://localhost:3001
 ```
 
-The settings of the endpoints are in `uploads/endpoints.json`, and each response is in its own file in the same directory. `uploads` is created in the directory the server was started from, so start it from the same place to find the same endpoints. The file is plain JSON with the fields `GET /list` shows. It is written when an endpoint changes and read once at startup, never while a mock is being served.
+The settings of the endpoints are in `uploads/endpoints.json`, and each response is in its own file in the same directory. The file is plain JSON with the fields `GET /list` shows. It is written when an endpoint changes and read once at startup, never while a mock is being served.
+
+`uploads` is created in the directory the server was started from. To find the same endpoints wherever you start it, [choose the directory yourself](#choose-where-the-data-is-kept).
 
 Good to know:
 
@@ -700,13 +702,33 @@ Good to know:
 - If `endpoints.json` itself cannot be read, because it was edited by hand into something that is not valid or was written by a newer version, the server stops and says why. It does not start empty, since the next change would write over the file.
 - Rate limit counters are not saved. Every limit starts fresh.
 
+### Choose where the data is kept
+
+Pass `--data-dir`, or set the `DATA_DIR` environment variable. The argument wins when both are given. The directory is created if it is not there.
+
+```bash
+./mockiapi-linux-amd64 --data-dir ~/.local/share/mockiapi
+DATA_DIR=~/.local/share/mockiapi ./mockiapi-linux-amd64
+```
+
+`endpoints.json` and the responses then live in that directory, and the server finds them from any working directory:
+
+```
+.: Restored 3 endpoints from /home/you/.local/share/mockiapi/endpoints.json
+```
+
+`endpoints.json` names each response by its file name only, so the directory can be moved, renamed or mounted somewhere else: point `--data-dir` at the new place. That includes an `uploads` directory written by an earlier version, which is read as it is and saved in the new form at the next change. A version older than 0.1.10 does not read the new form, and says so.
+
 ### Start empty
 
 `--no-persist` starts with no endpoints and keeps the new ones in memory only. What an earlier run saved is not loaded and not touched, so it is back at the next start without the flag.
 
 ```bash
 ./mockiapi-linux-amd64 --no-persist
+NO_PERSIST=true ./mockiapi-linux-amd64
 ```
+
+The variable takes `true`, `yes` or `1`. With Docker it saves replacing the command: `docker run -e NO_PERSIST=true ...`.
 
 ### Together with a mocks file
 
@@ -714,13 +736,13 @@ With `--mocks`, the saved endpoints are restored first and the file is registere
 
 ### With Docker
 
-A container has its own file system, so the endpoints go away with it unless `/app/uploads` is a volume:
+A container has its own file system, so the endpoints go away with it unless the data directory is a volume. Name the directory with `DATA_DIR` and mount the volume there:
 
 ```bash
-docker run -p 3001:3001 -v mockiapi-data:/app/uploads edufsantos/mockiapi
+docker run -p 3001:3001 -e DATA_DIR=/data -v mockiapi-data:/data edufsantos/mockiapi
 ```
 
-The `docker-compose.yml` of this repository already does that:
+Without `DATA_DIR` the image keeps its data in `/app/uploads`, so a volume mounted there by an earlier setup still works. The `docker-compose.yml` of this repository keeps that path and names it, so the variable and the volume are seen to go together:
 
 ```yaml
 services:
@@ -728,12 +750,16 @@ services:
     image: edufsantos/mockiapi
     ports:
       - "3001:3001"
+    environment:
+      DATA_DIR: /app/uploads
     volumes:
       - mockiapi-data:/app/uploads
 
 volumes:
   mockiapi-data:
 ```
+
+A volume can change its mount point at any time: nothing in it has to change, as long as `DATA_DIR` follows.
 
 ## Reference
 

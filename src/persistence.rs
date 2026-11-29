@@ -1,8 +1,9 @@
 //! The registered endpoints, written to a file so they are still there after a restart.
 //!
-//! The file holds the settings of every endpoint and the name of its response file in
-//! `uploads/`. It is rewritten whole when an endpoint is registered, changed or deleted,
-//! and read once at startup. Serving a mock request never touches it.
+//! The file holds the settings of every endpoint and the name of its response file, which
+//! sits next to it in the data directory. It is rewritten whole when an endpoint is
+//! registered, changed or deleted, and read once at startup. Serving a mock request never
+//! touches it.
 
 use std::fmt;
 use std::io;
@@ -17,11 +18,37 @@ use crate::middlewares::grpc_registry::GrpcRegistry;
 use crate::models::{AuthData, EndpointKind, Endpoints, MockBody, RateLimit};
 use crate::routing::Route;
 
-/// Where the server keeps its endpoints, next to their response files.
-pub const ENDPOINTS_FILE: &str = "uploads/endpoints.json";
+/// Name of the file the server keeps its endpoints in, next to their response files in the
+/// data directory.
+pub const ENDPOINTS_FILE: &str = "endpoints.json";
 
 /// The shape of the file. A change that an older server could not read gets a new number.
-const VERSION: u32 = 1;
+///
+/// Version 1 named each response by its path from the working directory, such as
+/// `uploads/<uuid>.json`. Version 2 keeps the file name only, so the data directory can be
+/// moved or mounted somewhere else.
+const VERSION: u32 = 2;
+
+/// The oldest shape this server still reads.
+const OLDEST_VERSION: u32 = 1;
+
+/// The path of a response file kept in the data directory, as an endpoint holds it.
+///
+/// Joined with `/` on every platform, so the default directory gives the same
+/// `uploads/<uuid>.json` everywhere. Windows opens such a path as well.
+pub fn response_file(data_dir: &Path, name: &str) -> String {
+    let directory = data_dir.to_string_lossy();
+    let directory = directory.trim_end_matches(['/', '\\']);
+
+    format!("{directory}/{name}")
+}
+
+/// The name of a response file, without the directory it was written under.
+fn file_name(file: &str) -> &str {
+    file.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file)
+}
 
 /// The whole file.
 #[derive(Debug, Serialize, Deserialize)]
@@ -50,6 +77,7 @@ pub struct StoredEndpoint {
     method: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// The name of the response file. A version 1 file has a path here.
     file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status_code: Option<u16>,
@@ -81,7 +109,7 @@ impl StoredEndpoint {
             kind: endpoint.kind(),
             method: endpoint.method.clone(),
             group: endpoint.group.clone(),
-            file: endpoint.file.clone(),
+            file: file_name(&endpoint.file).to_string(),
             status_code: endpoint.status_code,
             authentication: endpoint.authentication.clone(),
             delay: endpoint.delay,
@@ -102,13 +130,16 @@ impl StoredEndpoint {
     /// It goes through the validation a registration over HTTP goes through, which is what
     /// parses a GraphQL document and prepares a gRPC answer. The response is already where
     /// the endpoint says, so nothing is copied or written.
-    async fn registration(self) -> Result<Registration, String> {
-        let response = fs::read(&self.file)
+    ///
+    /// The response is looked for in `data_dir` by its name, whatever directory the file
+    /// was written under.
+    async fn registration(self, data_dir: &Path) -> Result<Registration, String> {
+        let file = response_file(data_dir, file_name(&self.file));
+        let response = fs::read(&file)
             .await
-            .map_err(|error| format!("the response file {} could not be read: {error}", self.file))?;
-        let file = self.file.clone();
+            .map_err(|error| format!("the response file {file} could not be read: {error}"))?;
         let mut registration = self.into_form(Bytes::from(response))
-            .validate(None)
+            .validate(None, data_dir)
             .map_err(|error| error.reason().to_string())?;
 
         registration.endpoint.file = file;
@@ -154,7 +185,7 @@ impl fmt::Display for PersistenceError {
             PersistenceError::Unreadable(reason) => write!(formatter, "the file could not be read: {reason}"),
             PersistenceError::Invalid(reason) => write!(formatter, "the file is not valid: {reason}"),
             PersistenceError::UnknownVersion(version) => {
-                write!(formatter, "the file has version {version}, and this server reads version {VERSION}")
+                write!(formatter, "the file has version {version}, and this server reads up to version {VERSION}")
             }
         }
     }
@@ -178,7 +209,7 @@ pub fn parse(content: &[u8]) -> Result<Vec<StoredEndpoint>, PersistenceError> {
     let invalid = |error: serde_json::Error| PersistenceError::Invalid(error.to_string());
     let versioned: Versioned = serde_json::from_slice(content).map_err(invalid)?;
 
-    if versioned.version != VERSION {
+    if !(OLDEST_VERSION..=VERSION).contains(&versioned.version) {
         return Err(PersistenceError::UnknownVersion(versioned.version));
     }
 
@@ -262,7 +293,7 @@ pub async fn restore(endpoints: &Endpoints, grpc_registry: &GrpcRegistry) -> Res
         let id = stored.id;
         let label = stored.label();
 
-        match stored.registration().await {
+        match stored.registration(endpoints.data_dir()).await {
             Ok(registration) => {
                 if let Some(grpc) = registration.grpc {
                     grpc_registry.register_mock(&grpc.service, &grpc.rpc, grpc.response);
@@ -340,10 +371,39 @@ mod tests {
 
     #[test]
     fn file_of_another_version_is_named_as_such() {
-        let newer = stored(r#"{ "version": 2, "sets": {} }"#).unwrap_err();
+        let newer = stored(r#"{ "version": 3, "sets": {} }"#).unwrap_err();
+        let none = stored(r#"{ "version": 0, "endpoints": [] }"#).unwrap_err();
 
-        assert_eq!(newer, PersistenceError::UnknownVersion(2));
-        assert!(newer.to_string().contains("version 2"));
+        assert_eq!(newer, PersistenceError::UnknownVersion(3));
+        assert!(newer.to_string().contains("version 3"));
+        assert_eq!(none, PersistenceError::UnknownVersion(0));
+    }
+
+    #[test]
+    fn file_of_the_first_version_is_still_read() {
+        let endpoints = stored(
+            r#"{ "version": 1, "endpoints": [
+                { "id": 4, "path": "/health", "type": "REST", "method": ["GET"], "file": "uploads/health.json" }
+            ] }"#,
+        )
+        .unwrap();
+
+        assert_eq!(file_name(&endpoints[0].file), "health.json");
+    }
+
+    #[test]
+    fn response_is_named_without_its_directory() {
+        assert_eq!(file_name("uploads/health.json"), "health.json");
+        assert_eq!(file_name(r"C:\data\health.json"), "health.json");
+        assert_eq!(file_name("/var/lib/mockiapi/health.json"), "health.json");
+        assert_eq!(file_name("health.json"), "health.json");
+    }
+
+    #[test]
+    fn response_file_is_found_in_the_data_directory() {
+        assert_eq!(response_file(Path::new("uploads"), "health.json"), "uploads/health.json");
+        assert_eq!(response_file(Path::new("/data/"), "health.json"), "/data/health.json");
+        assert_eq!(response_file(Path::new("/"), "health.json"), "/health.json");
     }
 
     #[test]
