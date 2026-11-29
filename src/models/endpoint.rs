@@ -1,3 +1,6 @@
+use std::error::Error;
+use std::fmt;
+use std::str::FromStr;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -43,7 +46,9 @@ pub struct Endpoint {
     /// Listed as the endpoint type. The content itself is never sent to the dashboard.
     #[serde(rename = "type", serialize_with = "serialize_kind")]
     pub body: MockBody,
-    pub method: Vec<String>,
+    /// The methods the endpoint answers, listed by their names.
+    #[serde(serialize_with = "serialize_methods")]
+    pub method: Vec<Method>,
     /// Free label the dashboard sorts endpoints under, such as `users` or `orders`.
     pub group: Option<String>,
     /// Path of the uploaded file on disk, kept so it can be removed with the endpoint.
@@ -70,9 +75,7 @@ impl Endpoint {
     }
 
     pub fn allows(&self, method: &Method) -> bool {
-        self.method
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(method.as_str()))
+        self.method.contains(method)
     }
 
     /// The status to answer with. Registration only stores codes that are valid.
@@ -87,8 +90,80 @@ fn serialize_kind<S: Serializer>(body: &MockBody, serializer: S) -> Result<S::Ok
     body.kind().serialize(serializer)
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+fn serialize_methods<S: Serializer>(methods: &[Method], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(methods.iter().map(Method::as_str))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimit {
     pub requests: usize,
     pub window_ms: u64,
+}
+
+/// Reads `<requests>/<window in ms>`, such as `10/1000`.
+impl FromStr for RateLimit {
+    type Err = InvalidRateLimit;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (requests, window_ms) = text.split_once('/').ok_or(InvalidRateLimit)?;
+        let requests = requests.trim().parse().map_err(|_| InvalidRateLimit)?;
+        let window_ms = window_ms.trim().parse().map_err(|_| InvalidRateLimit)?;
+
+        Ok(Self { requests, window_ms })
+    }
+}
+
+/// The text is not a rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidRateLimit;
+
+impl InvalidRateLimit {
+    pub const REASON: &'static str = "rate_limit must be <requests>/<window in ms>, for example 10/1000";
+}
+
+impl fmt::Display for InvalidRateLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(Self::REASON)
+    }
+}
+
+impl Error for InvalidRateLimit {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_is_read_as_requests_per_window() {
+        assert_eq!("10/1000".parse(), Ok(RateLimit { requests: 10, window_ms: 1000 }));
+        assert_eq!(" 2 / 500 ".parse(), Ok(RateLimit { requests: 2, window_ms: 500 }));
+    }
+
+    #[test]
+    fn text_that_is_not_a_rate_limit_is_refused() {
+        for text in ["", "10", "ten/1000", "10/second", "-1/1000", "10/1000/5"] {
+            assert_eq!(text.parse::<RateLimit>(), Err(InvalidRateLimit), "{text}");
+        }
+    }
+
+    #[test]
+    fn methods_are_listed_by_name() {
+        let endpoint = Endpoint {
+            body: MockBody::Raw(Bytes::new()),
+            method: vec![Method::GET, Method::POST],
+            group: None,
+            file: String::new(),
+            status_code: None,
+            authentication: None,
+            delay: None,
+            rate_limit: None,
+            with_dynamic_vars: None,
+        };
+
+        let listed = serde_json::to_value(&endpoint).unwrap();
+
+        assert_eq!(listed["method"], serde_json::json!(["GET", "POST"]));
+        assert!(endpoint.allows(&Method::POST));
+        assert!(!endpoint.allows(&Method::PUT));
+    }
 }

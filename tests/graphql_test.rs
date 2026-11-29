@@ -70,10 +70,17 @@ fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
 
+/// The answer to a request the mock document has an operation for, read back as JSON.
+fn answered(request: &str, mock: &Value) -> Value {
+    let answer = process_graphql(request, mock).unwrap().unwrap();
+
+    serde_json::from_slice(&answer).unwrap()
+}
+
 #[test]
 fn test_valid_query() {
     let request = r#"{ "query": "query getUser { id name email }" }"#;
-    let json = process_graphql(request, &mock_json_data()).unwrap().unwrap();
+    let json = answered(request, &mock_json_data());
     assert_eq!(json["data"]["id"], "123");
     assert_eq!(json["data"]["name"], "John Doe");
     assert_eq!(json["data"]["email"], "john@example.com");
@@ -82,7 +89,7 @@ fn test_valid_query() {
 #[test]
 fn test_valid_mutation() {
     let request = r#"{ "query": "mutation createUser { success user { id name  email } }" }"#;
-    let json = process_graphql(request, &mock_json_data()).unwrap().unwrap();
+    let json = answered(request, &mock_json_data());
     assert_eq!(json["data"]["user"]["id"], "789");
     assert_eq!(json["data"]["user"]["name"], "New User");
     assert_eq!(json["data"]["user"]["email"], "new@example.com");
@@ -112,7 +119,7 @@ fn test_query_that_does_not_parse() {
 #[test]
 fn test_partial_fields() {
     let request = r#"{ "query": "query getUser { name }" }"#;
-    let json = process_graphql(request, &mock_json_data()).unwrap().unwrap();
+    let json = answered(request, &mock_json_data());
     assert_eq!(json.as_object().unwrap().len(), 1);
     assert_eq!(json["data"]["name"], "John Doe");
 }
@@ -135,7 +142,7 @@ fn test_nested_fields() {
         }
         "#;
     let request = r#"{ "query": "query getUser { profile { bio } }" }"#;
-    let json = process_graphql(request, &parse(nested_data)).unwrap().unwrap();
+    let json = answered(request, &parse(nested_data));
     assert_eq!(json, serde_json::json!({ "data": { "profile": { "bio": "Hello" } } }));
 }
 
@@ -156,7 +163,7 @@ fn test_nested_fields_inside_a_list() {
         }
         "#;
     let request = r#"{ "query": "query listUsers { users { id name } }" }"#;
-    let json = process_graphql(request, &parse(list_data)).unwrap().unwrap();
+    let json = answered(request, &parse(list_data));
     assert_eq!(
         json,
         serde_json::json!({ "data": { "users": [{ "id": "1", "name": "Alice" }, { "id": "2", "name": "Bob" }] } })

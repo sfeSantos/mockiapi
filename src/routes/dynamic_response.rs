@@ -4,7 +4,6 @@ use warp::http::{Method, Response};
 use warp::hyper::Body;
 use warp::path::FullPath;
 use crate::handlers::{graphql, grpc, rest};
-use crate::middlewares::authentication::validate_auth;
 use crate::middlewares::grpc_registry::GrpcRegistry;
 use crate::models::{Endpoints, MockBody, MockError};
 use crate::utils::add_possible_delay;
@@ -37,8 +36,8 @@ async fn respond(
     let route = endpoints.find(path, query, &method)?;
     let endpoint = &route.endpoint;
 
-    if let Some(expected) = &endpoint.authentication
-        && !validate_auth(expected, auth_header)
+    if let Some(credentials) = &route.credentials
+        && !credentials.accepts(auth_header)
     {
         return Err(MockError::Unauthorized);
     }

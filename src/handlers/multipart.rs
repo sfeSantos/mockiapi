@@ -1,14 +1,10 @@
-use std::path::Path;
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::{StreamExt, TryStreamExt};
-use uuid::Uuid;
-use warp::http::StatusCode;
+use futures_util::{StreamExt, TryStreamExt};
 use warp::multipart::{FormData, Part};
-use crate::models::grpc::GrpcMockResponse;
-use crate::models::{AuthData, Endpoint, EndpointKind, MockBody, RateLimit, RegistrationError};
-use crate::persistence::response_file;
+use crate::handlers::registration::{Protocol, RegistrationRequest};
+use crate::models::{AuthData, RateLimit, RegistrationError};
 
-const DEFAULT_STATUS_CODE: u16 = 200;
+const UNREADABLE_FORM: RegistrationError = RegistrationError::Invalid("the form could not be read");
 
 /// The fields of the dashboard form, exactly as they were sent.
 #[derive(Debug, Default, Clone)]
@@ -29,24 +25,6 @@ pub struct RegistrationForm {
     pub file: Option<Bytes>,
 }
 
-/// A validated form, ready to be stored.
-#[derive(Debug)]
-pub struct Registration {
-    pub path: String,
-    pub endpoint: Endpoint,
-    /// The file to write to disk. `None` when the endpoint keeps the response it already had.
-    pub upload: Option<Bytes>,
-    pub grpc: Option<GrpcRegistration>,
-}
-
-/// The gRPC mock a registration adds to the registry.
-#[derive(Debug)]
-pub struct GrpcRegistration {
-    pub service: String,
-    pub rpc: String,
-    pub response: GrpcMockResponse,
-}
-
 impl RegistrationForm {
     /// Reads the multipart stream. Fields the server does not know are ignored.
     pub async fn read(form: FormData) -> Result<Self, RegistrationError> {
@@ -55,14 +33,13 @@ impl RegistrationForm {
 
         while let Some(part) = parts.next().await {
             let part = part.map_err(|_| UNREADABLE_FORM)?;
-            let name = part.name().to_string();
 
-            if name == "file" {
+            if part.name() == "file" {
                 fields.file = Some(part_bytes(part).await?);
                 continue;
             }
 
-            let Some(field) = fields.text_field(&name) else {
+            let Some(field) = fields.text_field(part.name()) else {
                 continue;
             };
             *field = Some(part_text(part).await?);
@@ -100,163 +77,46 @@ impl RegistrationForm {
             .map_err(|_| RegistrationError::Invalid("id must be the number GET /list gives for the endpoint"))
     }
 
-    /// The methods the form asks for, uppercased.
-    pub fn requested_methods(&self) -> Result<Vec<String>, RegistrationError> {
-        parse_methods(self.methods.as_deref().unwrap_or_default())
-    }
-
-    pub fn has_file(&self) -> bool {
-        self.file.is_some()
-    }
-
-    /// Checks every field and builds the endpoint. Nothing is written or stored here.
+    /// Reads the text of every field into the type the registration takes.
     ///
-    /// `previous` is the registration this one takes the place of, when there is one.
-    /// A form that comes without a file then keeps its response and replaces the rest.
-    /// `data_dir` is where the response of a form that brings a file will be written.
-    pub fn validate(self, previous: Option<&Endpoint>, data_dir: &Path) -> Result<Registration, RegistrationError> {
-        let path = non_empty(self.path)
-            .filter(|path| path.starts_with('/'))
-            .ok_or(RegistrationError::Invalid("path is required and must start with /"))?;
-        let method = parse_methods(self.methods.as_deref().unwrap_or_default())?;
-        let group = self.group
-            .map(|group| group.trim().to_string())
-            .filter(|group| !group.is_empty());
-        let status_code = parse_status_code(self.status_code.as_deref().unwrap_or_default())?;
-        let delay = self.delay.and_then(|delay| delay.trim().parse::<u64>().ok());
+    /// Only what text can get wrong is refused here, such as a rate limit that is not
+    /// `<requests>/<window in ms>`. What the values mean is checked with the request.
+    pub fn into_request(self) -> Result<RegistrationRequest, RegistrationError> {
         let rate_limit = parse_rate_limit(self.rate_limit.as_deref().unwrap_or_default())?;
         let authentication = parse_authentication(self.authentication.as_deref().unwrap_or_default())?;
-        let with_dynamic_vars = self.with_dynamic_vars.map(|flag| flag == "true");
-        let grpc_target = parse_grpc_target(non_empty(self.grpc_service), non_empty(self.grpc_rpc))?;
         let is_graphql = self.is_graphql.as_deref() == Some("true");
+        let protocol = Protocol::from_fields(self.grpc_service, self.grpc_rpc, is_graphql)?;
+        let methods = self.methods
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::to_string)
+            .collect();
 
-        let Some(upload) = self.file else {
-            let previous = previous.ok_or(RegistrationError::Invalid("a JSON response file is required"))?;
-            let kind = requested_kind(grpc_target.is_some(), is_graphql);
-            let endpoint = Endpoint {
-                body: kept_body(previous, kind)?,
-                method,
-                group,
-                file: previous.file.clone(),
-                status_code: Some(status_code),
-                authentication,
-                delay,
-                rate_limit,
-                with_dynamic_vars,
-            };
-
-            return Ok(Registration { path, endpoint, upload: None, grpc: None });
-        };
-
-        let (body, grpc) = match grpc_target {
-            Some((service, rpc)) => {
-                let output = serde_json::from_slice(&upload).map_err(|_| INVALID_JSON_FILE)?;
-                let response = GrpcMockResponse { output, delay_ms: delay, status: Some(status_code) };
-
-                let body = MockBody::Grpc { service: service.clone(), rpc: rpc.clone() };
-
-                (body, Some(GrpcRegistration { service, rpc, response }))
-            }
-            None if is_graphql => {
-                let document = serde_json::from_slice(&upload).map_err(|_| INVALID_JSON_FILE)?;
-
-                (MockBody::GraphQl(document), None)
-            }
-            // Cloning `Bytes` shares the upload with the copy that is written to disk.
-            None => (MockBody::Raw(upload.clone()), None),
-        };
-
-        let endpoint = Endpoint {
-            body,
-            method,
-            group,
-            file: response_file(data_dir, &format!("{}.json", Uuid::new_v4())),
-            status_code: Some(status_code),
-            authentication,
-            delay,
+        Ok(RegistrationRequest {
+            path: self.path.unwrap_or_default(),
+            methods,
+            group: self.group,
+            protocol,
+            // A value that is not a number, which is what an empty form field sends, means
+            // the default.
+            status_code: self.status_code.and_then(|code| code.trim().parse().ok()),
+            delay: self.delay.and_then(|delay| delay.trim().parse().ok()),
             rate_limit,
-            with_dynamic_vars,
-        };
-
-        Ok(Registration { path, endpoint, upload: Some(upload), grpc })
+            authentication,
+            with_dynamic_vars: self.with_dynamic_vars.map(|flag| flag == "true"),
+            response: self.file,
+        })
     }
 }
 
-fn requested_kind(has_grpc_target: bool, is_graphql: bool) -> EndpointKind {
-    match (has_grpc_target, is_graphql) {
-        (true, _) => EndpointKind::Grpc,
-        (false, true) => EndpointKind::GraphQl,
-        (false, false) => EndpointKind::Rest,
-    }
-}
-
-/// The response an endpoint keeps when it is registered again without a file.
-///
-/// The stored body only fits the kind it was prepared for, and the answers of a gRPC
-/// endpoint live in the registry, so both cases need a new file.
-fn kept_body(previous: &Endpoint, kind: EndpointKind) -> Result<MockBody, RegistrationError> {
-    if kind == EndpointKind::Grpc {
-        return Err(RegistrationError::Invalid("a JSON response file is required for a gRPC mock"));
-    }
-
-    if previous.kind() != kind {
-        return Err(RegistrationError::Invalid(
-            "a JSON response file is required to change the type of an endpoint",
-        ));
-    }
-
-    // Cheap for REST: `Bytes` is shared, not copied.
-    Ok(previous.body.clone())
-}
-
-const UNREADABLE_FORM: RegistrationError = RegistrationError::Invalid("the form could not be read");
-const INVALID_JSON_FILE: RegistrationError =
-    RegistrationError::Invalid("the response file must be valid JSON for GraphQL and gRPC endpoints");
-
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.is_empty())
-}
-
-fn parse_methods(value: &str) -> Result<Vec<String>, RegistrationError> {
-    let methods: Vec<String> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|method| !method.is_empty())
-        .map(str::to_ascii_uppercase)
-        .collect();
-
-    if methods.is_empty() {
-        return Err(RegistrationError::Invalid("at least one HTTP method is required"));
-    }
-
-    Ok(methods)
-}
-
-/// A value that is not a number, which is what an empty form field sends, means the default.
-fn parse_status_code(value: &str) -> Result<u16, RegistrationError> {
-    let Ok(code) = value.trim().parse::<u16>() else {
-        return Ok(DEFAULT_STATUS_CODE);
-    };
-
-    StatusCode::from_u16(code)
-        .map(|status| status.as_u16())
-        .map_err(|_| RegistrationError::Invalid("status_code must be between 100 and 999"))
-}
-
-/// Reads `<requests>/<window in ms>`. An empty value means no rate limit.
+/// An empty value means no rate limit.
 fn parse_rate_limit(value: &str) -> Result<Option<RateLimit>, RegistrationError> {
-    const INVALID: RegistrationError =
-        RegistrationError::Invalid("rate_limit must be <requests>/<window in ms>, for example 10/1000");
-
     if value.is_empty() {
         return Ok(None);
     }
 
-    let (requests, window_ms) = value.split_once('/').ok_or(INVALID)?;
-    let requests = requests.trim().parse::<usize>().map_err(|_| INVALID)?;
-    let window_ms = window_ms.trim().parse::<u64>().map_err(|_| INVALID)?;
-
-    Ok(Some(RateLimit { requests, window_ms }))
+    Ok(Some(value.parse()?))
 }
 
 /// Reads the credentials as JSON. An empty value or `null` means the endpoint is open.
@@ -270,18 +130,6 @@ fn parse_authentication(value: &str) -> Result<Option<AuthData>, RegistrationErr
         .map_err(|_| RegistrationError::Invalid(
             "authentication must be a JSON object with username and password, or with tokenData",
         ))
-}
-
-fn parse_grpc_target(
-    service: Option<String>,
-    rpc: Option<String>,
-) -> Result<Option<(String, String)>, RegistrationError> {
-    match (service, rpc) {
-        (Some(service), Some(rpc)) => Ok(Some((service, rpc))),
-        (Some(_), None) => Err(RegistrationError::Invalid("grpcRPC is required when grpcService is set")),
-        // The form sends grpcRPC for every kind of endpoint, so alone it means nothing.
-        (None, _) => Ok(None),
-    }
 }
 
 async fn part_text(part: Part) -> Result<String, RegistrationError> {
@@ -305,6 +153,16 @@ pub async fn part_bytes(part: Part) -> Result<Bytes, RegistrationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use crate::handlers::registration::Registration;
+    use crate::models::{Endpoint, EndpointKind, MockBody};
+
+    impl RegistrationForm {
+        /// Reads the form and checks the request it makes, as a registration does.
+        fn validate(self, previous: Option<&Endpoint>, data_dir: &Path) -> Result<Registration, RegistrationError> {
+            self.into_request()?.validate(previous, data_dir)
+        }
+    }
 
     fn data_dir() -> &'static Path {
         Path::new("uploads")

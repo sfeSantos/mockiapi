@@ -3,8 +3,9 @@
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::Value;
+use crate::handlers::registration::Protocol;
 use crate::mocks::{MockEntry, MocksError, Parsed, ResponseSource};
-use crate::models::{AuthData, EndpointKind, RateLimit};
+use crate::models::{AuthData, EndpointKind, InvalidRateLimit, RateLimit};
 
 /// The whole file. A field nobody knows is refused, which catches a misspelled one.
 #[derive(Debug, Deserialize)]
@@ -48,10 +49,12 @@ enum RateLimitSpec {
 }
 
 impl RateLimitSpec {
-    fn into_text(self) -> String {
+    /// Empty text means no rate limit, as it does in the form.
+    fn into_limit(self) -> Result<Option<RateLimit>, InvalidRateLimit> {
         match self {
-            RateLimitSpec::Text(text) => text,
-            RateLimitSpec::Parts(limit) => format!("{}/{}", limit.requests, limit.window_ms),
+            RateLimitSpec::Text(text) if text.is_empty() => Ok(None),
+            RateLimitSpec::Text(text) => text.parse().map(Some),
+            RateLimitSpec::Parts(limit) => Ok(Some(limit)),
         }
     }
 }
@@ -77,10 +80,11 @@ impl ManifestEntry {
             (Some(_), true) => return Err(refused("grpcService is only for an endpoint of type gRPC")),
             (kind, false) => kind.unwrap_or(EndpointKind::Rest),
         };
-        let grpc = match (self.grpc_service, self.grpc_rpc) {
-            (Some(service), Some(rpc)) => Some((service, rpc)),
-            (Some(_), None) => return Err(refused("grpcRPC is required when grpcService is set")),
-            (None, _) => None,
+        let protocol = Protocol::from_fields(self.grpc_service, self.grpc_rpc, kind == EndpointKind::GraphQl)
+            .map_err(|error| refused(error.reason()))?;
+        let rate_limit = match self.rate_limit {
+            Some(limit) => limit.into_limit().map_err(|_| refused(InvalidRateLimit::REASON))?,
+            None => None,
         };
         let response = match (self.file, self.body) {
             (Some(file), None) => ResponseSource::File(file),
@@ -93,13 +97,12 @@ impl ManifestEntry {
             path: self.path,
             methods: methods_or_default(self.methods, kind),
             group: self.group,
-            kind,
+            protocol,
             status_code: self.status_code,
             delay: self.delay,
-            rate_limit: self.rate_limit.map(RateLimitSpec::into_text),
+            rate_limit,
             authentication: self.authentication,
             with_dynamic_vars: self.with_dynamic_vars,
-            grpc,
             response,
         })
     }
@@ -156,7 +159,7 @@ mod tests {
 
         assert_eq!(entry.path, "/health");
         assert_eq!(entry.methods, ["GET"]);
-        assert_eq!(entry.kind, EndpointKind::Rest);
+        assert_eq!(entry.protocol, Protocol::Rest);
         assert_eq!(entry.status_code, None);
         assert!(!entry.with_dynamic_vars);
         assert!(matches!(entry.response, ResponseSource::Inline(ref body) if body.starts_with(b"{")));
@@ -182,7 +185,7 @@ mod tests {
         assert_eq!(entry.group.as_deref(), Some("users"));
         assert_eq!(entry.status_code, Some(201));
         assert_eq!(entry.delay, Some(150));
-        assert_eq!(entry.rate_limit.as_deref(), Some("10/1000"));
+        assert_eq!(entry.rate_limit, Some(RateLimit { requests: 10, window_ms: 1000 }));
         assert_eq!(entry.authentication.unwrap().token_data.as_deref(), Some("secret"));
         assert!(entry.with_dynamic_vars);
         assert_eq!(entry.response, ResponseSource::File("responses/user.json".to_string()));
@@ -194,7 +197,15 @@ mod tests {
             "endpoints:\n  - path: /limited\n    rate_limit: { requests: 2, window_ms: 500 }\n    body: {}\n",
         );
 
-        assert_eq!(entry.rate_limit.as_deref(), Some("2/500"));
+        assert_eq!(entry.rate_limit, Some(RateLimit { requests: 2, window_ms: 500 }));
+    }
+
+    #[test]
+    fn rate_limit_that_cannot_be_read_is_refused_and_an_empty_one_means_none() {
+        let unlimited = only_entry("endpoints:\n  - path: /open\n    rate_limit: ''\n    body: {}\n");
+
+        assert_eq!(unlimited.rate_limit, None);
+        assert!(reason("endpoints:\n  - path: /limited\n    rate_limit: often\n    body: {}\n").contains("rate_limit"));
     }
 
     #[test]
@@ -211,11 +222,10 @@ mod tests {
             "endpoints:\n  - path: /grpc\n    grpcService: Books\n    grpcRPC: GetBook\n    body: { id: b1 }\n",
         );
 
-        assert_eq!(graphql.kind, EndpointKind::GraphQl);
+        assert_eq!(graphql.protocol, Protocol::GraphQl);
         assert_eq!(graphql.methods, ["POST"]);
-        assert_eq!(grpc.kind, EndpointKind::Grpc);
         assert_eq!(grpc.methods, ["POST"]);
-        assert_eq!(grpc.grpc, Some(("Books".to_string(), "GetBook".to_string())));
+        assert_eq!(grpc.protocol, Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() });
     }
 
     #[test]

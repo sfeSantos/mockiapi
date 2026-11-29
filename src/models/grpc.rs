@@ -1,14 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct GrpcMockRequest {
-    pub service: String,
-    #[serde(rename = "rpc")]
-    pub method: String,
-    #[serde(rename = "request")]
-    pub input: serde_json::Value,
-}
-
+/// The answer a gRPC mock was registered with.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GrpcMockResponse {
     pub output: serde_json::Value,

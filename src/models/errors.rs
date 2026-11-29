@@ -1,5 +1,8 @@
+use std::error::Error;
+use std::fmt;
 use warp::http::{Response, StatusCode};
 use warp::hyper::Body;
+use crate::models::InvalidRateLimit;
 use crate::routing::Miss;
 
 /// Why a mock endpoint did not answer with its registered response.
@@ -43,6 +46,14 @@ impl MockError {
     }
 }
 
+impl fmt::Display for MockError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message().trim_end())
+    }
+}
+
+impl Error for MockError {}
+
 impl From<Miss> for MockError {
     fn from(miss: Miss) -> Self {
         match miss {
@@ -76,3 +87,17 @@ impl RegistrationError {
         }
     }
 }
+
+impl From<InvalidRateLimit> for RegistrationError {
+    fn from(_: InvalidRateLimit) -> Self {
+        RegistrationError::Invalid(InvalidRateLimit::REASON)
+    }
+}
+
+impl fmt::Display for RegistrationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl Error for RegistrationError {}

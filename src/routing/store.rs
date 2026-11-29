@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Serialize, Serializer};
 use warp::http::Method;
+use crate::middlewares::authentication::Credentials;
 use crate::middlewares::rate_limit::RateLimiter;
 use crate::models::Endpoint;
 use crate::config::DEFAULT_DATA_DIR;
@@ -19,16 +20,18 @@ pub struct Route {
     pub path: String,
     pub pattern: RoutePattern,
     pub endpoint: Endpoint,
+    /// Present when the endpoint asks for credentials, ready to be compared with a header.
+    pub credentials: Option<Credentials>,
     /// Present when the endpoint was registered with a rate limit.
     pub limiter: Option<RateLimiter>,
 }
 
 impl Route {
-    fn shares_a_method_with(&self, methods: &[String]) -> bool {
+    fn shares_a_method_with(&self, methods: &[Method]) -> bool {
         self.endpoint
             .method
             .iter()
-            .any(|allowed| methods.iter().any(|method| method.eq_ignore_ascii_case(allowed)))
+            .any(|allowed| methods.contains(allowed))
     }
 }
 
@@ -96,8 +99,11 @@ impl EndpointStore {
             (None, _) => self.next_id(),
         };
         let pattern = RoutePattern::parse(&path);
-        let limiter = endpoint.rate_limit.clone().map(RateLimiter::new);
-        let route = Arc::new(Route { id, path, pattern, endpoint, limiter });
+        let limiter = endpoint.rate_limit.map(RateLimiter::new);
+        let credentials = endpoint.authentication
+            .as_ref()
+            .map(Credentials::from);
+        let route = Arc::new(Route { id, path, pattern, endpoint, credentials, limiter });
 
         let candidates = if route.pattern.has_literal_path() {
             let (literal_path, _) = split_path_and_query(&route.path);
@@ -190,7 +196,7 @@ impl EndpointStore {
     pub fn overlapping<'store>(
         &'store self,
         path: &'store str,
-        methods: &'store [String],
+        methods: &'store [Method],
     ) -> impl Iterator<Item = &'store Arc<Route>> {
         self.registered_on(path)
             .filter(move |route| route.shares_a_method_with(methods))
@@ -310,7 +316,7 @@ impl Endpoints {
     }
 
     /// The registrations of a path that answer at least one of the given methods.
-    pub fn overlapping(&self, path: &str, methods: &[String]) -> Vec<Arc<Route>> {
+    pub fn overlapping(&self, path: &str, methods: &[Method]) -> Vec<Arc<Route>> {
         self.read()
             .overlapping(path, methods)
             .cloned()
@@ -391,7 +397,7 @@ mod tests {
             body: MockBody::Raw(Bytes::new()),
             method: methods
                 .iter()
-                .map(|method| method.to_string())
+                .map(|method| method.parse().unwrap())
                 .collect(),
             group: None,
             file: file.to_string(),

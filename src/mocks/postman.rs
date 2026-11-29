@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde_json::Value;
+use crate::handlers::registration::Protocol;
 use crate::mocks::{MockEntry, Parsed, ResponseSource};
-use crate::models::EndpointKind;
 
 /// Part of the schema address every v2 collection carries in `info.schema`.
 const SCHEMA_MARK: &str = "/collection/v2";
@@ -87,13 +87,12 @@ impl Reader {
             path,
             methods: vec![method],
             group: group.map(str::to_string),
-            kind: EndpointKind::Rest,
+            protocol: Protocol::Rest,
             status_code: Some(status_code),
             delay: None,
             rate_limit: None,
             authentication: None,
             with_dynamic_vars: false,
-            grpc: None,
             response: ResponseSource::Inline(Bytes::copy_from_slice(body.as_bytes())),
         });
     }

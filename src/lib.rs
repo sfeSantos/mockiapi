@@ -1,3 +1,4 @@
+pub mod access_log;
 pub mod config;
 pub mod utils;
 pub mod handlers;

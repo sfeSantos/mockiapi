@@ -104,6 +104,8 @@ impl fmt::Display for ConfigError {
     }
 }
 
+impl std::error::Error for ConfigError {}
+
 /// Reads the command line, without the program name, and the environment.
 ///
 /// An argument wins over its variable, and an empty variable counts as not set.

@@ -1,30 +1,244 @@
+//! Registering an endpoint: what is asked for, how it is checked and how it is stored.
+
+use std::path::Path;
 use std::sync::Arc;
+use bytes::Bytes;
 use tokio::fs;
-use crate::handlers::multipart::RegistrationForm;
+use uuid::Uuid;
+use warp::http::{Method, StatusCode};
 use crate::middlewares::grpc_registry::GrpcRegistry;
-use crate::models::{Endpoints, RegistrationError};
+use crate::models::grpc::GrpcMockResponse;
+use crate::models::{AuthData, Endpoint, EndpointKind, Endpoints, MockBody, RateLimit, RegistrationError};
+use crate::persistence::response_file;
 use crate::routing::Route;
+
+const DEFAULT_STATUS_CODE: u16 = 200;
 
 const UNKNOWN_ID: RegistrationError = RegistrationError::Invalid("no endpoint has this id");
 const FILE_REQUIRED: RegistrationError = RegistrationError::Invalid("a JSON response file is required");
 const AMBIGUOUS_RESPONSE: RegistrationError = RegistrationError::Invalid(
     "this path has several endpoints for these methods: send a JSON response file, or the id of the one to change",
 );
+const INVALID_JSON_FILE: RegistrationError =
+    RegistrationError::Invalid("the response file must be valid JSON for GraphQL and gRPC endpoints");
 
-/// Stores what a form asks for and returns the id of the registration.
+/// The protocol an endpoint is asked to answer, with what only that protocol needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Protocol {
+    Rest,
+    GraphQl,
+    Grpc { service: String, rpc: String },
+}
+
+impl Protocol {
+    /// Reads the protocol from the loose fields the form and the saved endpoints keep it in.
+    ///
+    /// An empty name counts as missing: the form sends both for every kind of endpoint.
+    pub fn from_fields(
+        grpc_service: Option<String>,
+        grpc_rpc: Option<String>,
+        is_graphql: bool,
+    ) -> Result<Self, RegistrationError> {
+        let named = |name: Option<String>| name.filter(|name| !name.is_empty());
+
+        match (named(grpc_service), named(grpc_rpc)) {
+            (Some(service), Some(rpc)) => Ok(Protocol::Grpc { service, rpc }),
+            (Some(_), None) => Err(RegistrationError::Invalid("grpcRPC is required when grpcService is set")),
+            // A grpcRPC alone means nothing.
+            (None, _) if is_graphql => Ok(Protocol::GraphQl),
+            (None, _) => Ok(Protocol::Rest),
+        }
+    }
+
+    pub fn kind(&self) -> EndpointKind {
+        match self {
+            Protocol::Rest => EndpointKind::Rest,
+            Protocol::GraphQl => EndpointKind::GraphQl,
+            Protocol::Grpc { .. } => EndpointKind::Grpc,
+        }
+    }
+}
+
+/// What a registration asks for, with every setting already read into its type.
 ///
-/// The new registration takes the place of the one the form names by id, and of every
+/// The dashboard form, a mocks file and the endpoints saved on disk each become one of
+/// these, so an endpoint is checked and built the same way wherever it came from.
+#[derive(Debug, Clone)]
+pub struct RegistrationRequest {
+    pub path: String,
+    /// As they were written. Checking them trims and uppercases each one.
+    pub methods: Vec<String>,
+    pub group: Option<String>,
+    pub protocol: Protocol,
+    /// Left out, the endpoint answers 200.
+    pub status_code: Option<u16>,
+    pub delay: Option<u64>,
+    pub rate_limit: Option<RateLimit>,
+    pub authentication: Option<AuthData>,
+    pub with_dynamic_vars: Option<bool>,
+    /// The response to answer with. Left out, the endpoint keeps the one it already has.
+    pub response: Option<Bytes>,
+}
+
+/// A request that passed every check, ready to be stored.
+#[derive(Debug)]
+pub struct Registration {
+    pub path: String,
+    pub endpoint: Endpoint,
+    /// The file to write to disk. `None` when the endpoint keeps the response it already had.
+    pub upload: Option<Bytes>,
+    pub grpc: Option<GrpcRegistration>,
+}
+
+/// The gRPC mock a registration adds to the registry.
+#[derive(Debug)]
+pub struct GrpcRegistration {
+    pub service: String,
+    pub rpc: String,
+    pub response: GrpcMockResponse,
+}
+
+impl RegistrationRequest {
+    /// The methods the request asks for, trimmed and uppercased.
+    pub fn methods(&self) -> Result<Vec<Method>, RegistrationError> {
+        let methods = self.methods
+            .iter()
+            .map(|method| method.trim())
+            .filter(|method| !method.is_empty())
+            .map(parse_method)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if methods.is_empty() {
+            return Err(RegistrationError::Invalid("at least one HTTP method is required"));
+        }
+
+        Ok(methods)
+    }
+
+    /// Checks every setting and builds the endpoint. Nothing is written or stored here.
+    ///
+    /// `previous` is the registration this one takes the place of, when there is one.
+    /// A request that comes without a response then keeps its response and replaces the
+    /// rest. `data_dir` is where a response the request brings will be written.
+    pub fn validate(self, previous: Option<&Endpoint>, data_dir: &Path) -> Result<Registration, RegistrationError> {
+        if !self.path.starts_with('/') {
+            return Err(RegistrationError::Invalid("path is required and must start with /"));
+        }
+
+        let method = self.methods()?;
+        let group = self.group
+            .map(|group| group.trim().to_string())
+            .filter(|group| !group.is_empty());
+        let status_code = valid_status_code(self.status_code)?;
+
+        let Some(upload) = self.response else {
+            let previous = previous.ok_or(FILE_REQUIRED)?;
+            let endpoint = Endpoint {
+                body: kept_body(previous, self.protocol.kind())?,
+                method,
+                group,
+                file: previous.file.clone(),
+                status_code: Some(status_code),
+                authentication: self.authentication,
+                delay: self.delay,
+                rate_limit: self.rate_limit,
+                with_dynamic_vars: self.with_dynamic_vars,
+            };
+
+            return Ok(Registration { path: self.path, endpoint, upload: None, grpc: None });
+        };
+
+        let (body, grpc) = match self.protocol {
+            Protocol::Grpc { service, rpc } => {
+                let output = serde_json::from_slice(&upload).map_err(|_| INVALID_JSON_FILE)?;
+                let response = GrpcMockResponse { output, delay_ms: self.delay, status: Some(status_code) };
+                let body = MockBody::Grpc { service: service.clone(), rpc: rpc.clone() };
+
+                (body, Some(GrpcRegistration { service, rpc, response }))
+            }
+            Protocol::GraphQl => {
+                let document = serde_json::from_slice(&upload).map_err(|_| INVALID_JSON_FILE)?;
+
+                (MockBody::GraphQl(document), None)
+            }
+            // Cloning `Bytes` shares the upload with the copy that is written to disk.
+            Protocol::Rest => (MockBody::Raw(upload.clone()), None),
+        };
+
+        let endpoint = Endpoint {
+            body,
+            method,
+            group,
+            file: response_file(data_dir, &format!("{}.json", Uuid::new_v4())),
+            status_code: Some(status_code),
+            authentication: self.authentication,
+            delay: self.delay,
+            rate_limit: self.rate_limit,
+            with_dynamic_vars: self.with_dynamic_vars,
+        };
+
+        Ok(Registration { path: self.path, endpoint, upload: Some(upload), grpc })
+    }
+}
+
+fn parse_method(method: &str) -> Result<Method, RegistrationError> {
+    Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+        .map_err(|_| RegistrationError::Invalid("methods must be HTTP methods, such as GET or POST"))
+}
+
+fn valid_status_code(code: Option<u16>) -> Result<u16, RegistrationError> {
+    let Some(code) = code else {
+        return Ok(DEFAULT_STATUS_CODE);
+    };
+
+    StatusCode::from_u16(code)
+        .map(|status| status.as_u16())
+        .map_err(|_| RegistrationError::Invalid("status_code must be between 100 and 999"))
+}
+
+/// The response an endpoint keeps when it is registered again without one.
+///
+/// The stored body only fits the kind it was prepared for, and the answers of a gRPC
+/// endpoint live in the registry, so both cases need a new file.
+fn kept_body(previous: &Endpoint, kind: EndpointKind) -> Result<MockBody, RegistrationError> {
+    if kind == EndpointKind::Grpc {
+        return Err(RegistrationError::Invalid("a JSON response file is required for a gRPC mock"));
+    }
+
+    if previous.kind() != kind {
+        return Err(RegistrationError::Invalid(
+            "a JSON response file is required to change the type of an endpoint",
+        ));
+    }
+
+    // Cheap for REST: `Bytes` is shared, not copied.
+    Ok(previous.body.clone())
+}
+
+/// Checks what a request asks for, stores it and returns the id of the registration.
+///
+/// The new registration takes the place of the one named by `target`, and of every
 /// registration of its path that shares a method with it. Their uploads go away with
 /// them, except the one the new registration keeps.
 pub async fn register(
-    form: RegistrationForm,
+    request: RegistrationRequest,
+    target: Option<u64>,
     endpoints: &Endpoints,
     grpc_registry: &GrpcRegistry,
 ) -> Result<u64, RegistrationError> {
-    let target = form.target()?;
-    let previous = previous_registration(&form, target, endpoints)?;
-    let registration = form.validate(previous.as_deref().map(|route| &route.endpoint), endpoints.data_dir())?;
+    let previous = previous_registration(&request, target, endpoints)?;
+    let registration = request.validate(previous.as_deref().map(|route| &route.endpoint), endpoints.data_dir())?;
 
+    store(registration, target, endpoints, grpc_registry).await
+}
+
+/// Stores a registration that was already checked and returns its id.
+pub async fn store(
+    registration: Registration,
+    target: Option<u64>,
+    endpoints: &Endpoints,
+    grpc_registry: &GrpcRegistry,
+) -> Result<u64, RegistrationError> {
     if let Some(upload) = &registration.upload {
         fs::write(&registration.endpoint.file, upload)
             .await
@@ -32,7 +246,7 @@ pub async fn register(
     }
 
     if let Some(grpc) = registration.grpc {
-        grpc_registry.register_mock(&grpc.service, &grpc.rpc, grpc.response);
+        grpc_registry.register_mock(grpc.service, grpc.rpc, grpc.response);
     }
 
     let kept_file = registration.endpoint.file.clone();
@@ -49,12 +263,12 @@ pub async fn register(
     Ok(inserted.id)
 }
 
-/// The registration whose response a form without a file keeps.
+/// The registration whose response a request without one keeps.
 ///
-/// It is the one named by id, or the only one the form replaces. A form that brings a
-/// file needs none, unless it names an id, which then has to exist.
+/// It is the one named by id, or the only one the request replaces. A request that brings
+/// a response needs none, unless it names an id, which then has to exist.
 fn previous_registration(
-    form: &RegistrationForm,
+    request: &RegistrationRequest,
     target: Option<u64>,
     endpoints: &Endpoints,
 ) -> Result<Option<Arc<Route>>, RegistrationError> {
@@ -64,12 +278,12 @@ fn previous_registration(
             .ok_or(UNKNOWN_ID);
     }
 
-    if form.has_file() {
+    if request.response.is_some() {
         return Ok(None);
     }
 
-    let methods = form.requested_methods()?;
-    let mut replaced = endpoints.overlapping(form.path.as_deref().unwrap_or_default(), &methods);
+    let methods = request.methods()?;
+    let mut replaced = endpoints.overlapping(&request.path, &methods);
 
     match replaced.len() {
         0 => Err(FILE_REQUIRED),
@@ -99,5 +313,72 @@ pub fn forget_grpc_mocks(removed: &[Arc<Route>], endpoints: &Endpoints, grpc_reg
 pub async fn remove_upload(file: &str) {
     if fs::remove_file(file).await.is_err() {
         log::info!("Failed to delete file: {}", file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> RegistrationRequest {
+        RegistrationRequest {
+            path: "/api/hello".to_string(),
+            methods: vec!["GET".to_string()],
+            group: None,
+            protocol: Protocol::Rest,
+            status_code: None,
+            delay: None,
+            rate_limit: None,
+            authentication: None,
+            with_dynamic_vars: None,
+            response: Some(Bytes::from_static(b"{}")),
+        }
+    }
+
+    fn reason(request: RegistrationRequest) -> &'static str {
+        request.validate(None, Path::new("uploads")).unwrap_err().reason()
+    }
+
+    #[test]
+    fn typed_request_becomes_an_endpoint_with_its_settings() {
+        let registration = RegistrationRequest {
+            methods: vec![" get".to_string(), "Post ".to_string(), String::new()],
+            status_code: Some(201),
+            delay: Some(50),
+            rate_limit: Some(RateLimit { requests: 2, window_ms: 500 }),
+            with_dynamic_vars: Some(true),
+            ..request()
+        }
+        .validate(None, Path::new("uploads"))
+        .unwrap();
+        let endpoint = registration.endpoint;
+
+        assert_eq!(endpoint.method, [Method::GET, Method::POST]);
+        assert_eq!(endpoint.status_code, Some(201));
+        assert_eq!(endpoint.delay, Some(50));
+        assert_eq!(endpoint.rate_limit, Some(RateLimit { requests: 2, window_ms: 500 }));
+        assert_eq!(endpoint.with_dynamic_vars, Some(true));
+        assert!(endpoint.file.starts_with("uploads/"));
+    }
+
+    #[test]
+    fn text_that_cannot_be_a_method_is_refused() {
+        assert!(reason(RegistrationRequest { methods: vec!["GET POST".to_string()], ..request() }).contains("HTTP methods"));
+        assert!(reason(RegistrationRequest { methods: vec![" ".to_string()], ..request() }).contains("at least one"));
+    }
+
+    #[test]
+    fn protocol_is_read_from_the_loose_fields() {
+        let named = |name: &str| Some(name.to_string());
+
+        assert_eq!(Protocol::from_fields(None, None, false), Ok(Protocol::Rest));
+        assert_eq!(Protocol::from_fields(None, None, true), Ok(Protocol::GraphQl));
+        assert_eq!(Protocol::from_fields(named(""), named(""), false), Ok(Protocol::Rest));
+        assert_eq!(Protocol::from_fields(None, named("GetBook"), true), Ok(Protocol::GraphQl));
+        assert_eq!(
+            Protocol::from_fields(named("Books"), named("GetBook"), true),
+            Ok(Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() })
+        );
+        assert!(Protocol::from_fields(named("Books"), named(""), false).is_err());
     }
 }

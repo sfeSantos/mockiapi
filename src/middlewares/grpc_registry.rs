@@ -41,11 +41,11 @@ impl GrpcRegistry {
         Self::default()
     }
 
-    pub fn register_mock(&self, service: &str, method: &str, response: GrpcMockResponse) {
+    pub fn register_mock(&self, service: impl Into<String>, method: impl Into<String>, response: GrpcMockResponse) {
         self.write()
-            .entry(service.to_string())
+            .entry(service.into())
             .or_default()
-            .insert(method.to_string(), Arc::new(response.into()));
+            .insert(method.into(), Arc::new(response.into()));
     }
 
     pub fn get_mock(&self, service: &str, method: &str) -> Option<Arc<GrpcMock>> {
@@ -96,7 +96,7 @@ mod tests {
         let registry = GrpcRegistry::new();
 
         for (service, method) in mocks {
-            registry.register_mock(service, method, GrpcMockResponse { output: json!({}), delay_ms: None, status: None });
+            registry.register_mock(*service, *method, GrpcMockResponse { output: json!({}), delay_ms: None, status: None });
         }
 
         registry

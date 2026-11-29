@@ -80,6 +80,10 @@ jobs:
             echo "::error::${{ matrix.asset }} should be $ARCHITECTURE, but file says: $description"
             exit 1
           fi
+      # Once is enough: the lints do not depend on the target.
+      - name: Lint
+        if: matrix.asset == 'mockiapi-linux-amd64'
+        run: cargo clippy --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo test --target ${{ matrix.target }}
       # Catches a crate that no longer packages, long before a tag tries to publish it.

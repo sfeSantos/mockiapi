@@ -801,7 +801,7 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 
 ### Logs
 
-Logging is off unless the `RUST_LOG` environment variable is set. With `RUST_LOG=info`, the server writes one line per request with the client address, method, path, status, time taken and headers.
+Logging is off unless the `RUST_LOG` environment variable is set. With `RUST_LOG=info`, the server writes one line per request with the client address, method, path, status, time taken and headers. The values of the `Authorization`, `Proxy-Authorization` and `Cookie` headers are replaced by `<redacted>`, so the log never holds credentials.
 
 ### Development
 

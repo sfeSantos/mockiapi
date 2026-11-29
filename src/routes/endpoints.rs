@@ -28,7 +28,8 @@ async fn register_form(
     grpc_registry: &GrpcRegistry,
 ) -> Result<(), RegistrationError> {
     let form = RegistrationForm::read(form).await?;
-    register(form, endpoints, grpc_registry).await?;
+    let target = form.target()?;
+    register(form.into_request()?, target, endpoints, grpc_registry).await?;
     endpoints.save().await;
 
     Ok(())
