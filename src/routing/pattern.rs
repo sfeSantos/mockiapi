@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use crate::middlewares::dynamic_vars::Variables;
 
 /// One piece of a registered path or query: fixed text, or a `{name}` placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,14 +97,18 @@ impl RoutePattern {
 
     /// Collects the values a request carries in its path and query, keyed by variable name.
     ///
-    /// The path must already match this pattern.
-    pub fn capture(&self, path: &str, query: &str, variables: &mut HashMap<String, String>) {
+    /// The path must already match this pattern. A name is borrowed from the pattern, and a
+    /// value from the request unless it has to be decoded.
+    pub fn capture<'request>(
+        &'request self,
+        path: &'request str,
+        query: &'request str,
+        variables: &mut Variables<'request>,
+    ) {
         for (segment, value) in self.segments.iter().zip(path_segments(path)) {
             if let Token::Param(name) = segment {
-                let decoded = urlencoding::decode(value)
-                    .map(|decoded| decoded.into_owned())
-                    .unwrap_or_else(|_| value.to_string());
-                variables.insert(name.clone(), decoded);
+                let decoded = urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
+                variables.insert(Cow::Borrowed(name), decoded);
             }
         }
 
@@ -113,11 +118,11 @@ impl RoutePattern {
                     && rule.key == key
                     && alias.as_str() != key
                 {
-                    variables.insert(alias.clone(), value.to_string());
+                    variables.insert(Cow::Borrowed(alias), value.clone());
                 }
             }
 
-            variables.insert(key.into_owned(), value.into_owned());
+            variables.insert(key, value);
         }
     }
 }
@@ -135,8 +140,12 @@ fn path_segments(path: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
-    fn captured(pattern: &RoutePattern, path: &str, query: &str) -> HashMap<String, String> {
-        let mut variables = HashMap::new();
+    fn captured<'request>(
+        pattern: &'request RoutePattern,
+        path: &'request str,
+        query: &'request str,
+    ) -> Variables<'request> {
+        let mut variables = Variables::new();
         pattern.capture(path, query, &mut variables);
 
         variables

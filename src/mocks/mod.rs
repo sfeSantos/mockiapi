@@ -14,10 +14,9 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::fs;
-use crate::handlers::multipart::RegistrationForm;
-use crate::handlers::registration::register;
+use crate::handlers::registration::{store, Protocol, RegistrationRequest};
 use crate::middlewares::grpc_registry::GrpcRegistry;
-use crate::models::{AuthData, EndpointKind, Endpoints};
+use crate::models::{AuthData, Endpoints, RateLimit};
 
 /// How the text of a mocks file is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,38 +57,29 @@ pub struct MockEntry {
     /// Uppercased, and never empty.
     pub methods: Vec<String>,
     pub group: Option<String>,
-    pub kind: EndpointKind,
+    pub protocol: Protocol,
     pub status_code: Option<u16>,
     pub delay: Option<u64>,
-    /// `<requests>/<window in ms>`, as the registration form takes it.
-    pub rate_limit: Option<String>,
+    pub rate_limit: Option<RateLimit>,
     pub authentication: Option<AuthData>,
     pub with_dynamic_vars: bool,
-    /// The service and the RPC of a gRPC mock.
-    pub grpc: Option<(String, String)>,
     pub response: ResponseSource,
 }
 
 impl MockEntry {
-    /// The entry as the form the dashboard would send for it.
-    fn into_form(self, response: Bytes) -> RegistrationForm {
-        let (grpc_service, grpc_rpc) = self.grpc.unzip();
-
-        RegistrationForm {
-            id: None,
-            path: Some(self.path),
+    /// What the entry asks to register, with the response it names.
+    fn into_request(self, response: Bytes) -> RegistrationRequest {
+        RegistrationRequest {
+            path: self.path,
+            methods: self.methods,
             group: self.group,
-            methods: Some(self.methods.join(",")),
-            status_code: self.status_code.map(|code| code.to_string()),
-            delay: self.delay.map(|delay| delay.to_string()),
+            protocol: self.protocol,
+            status_code: self.status_code,
+            delay: self.delay,
             rate_limit: self.rate_limit,
-            authentication: self.authentication
-                .and_then(|authentication| serde_json::to_string(&authentication).ok()),
-            with_dynamic_vars: Some(self.with_dynamic_vars.to_string()),
-            is_graphql: Some((self.kind == EndpointKind::GraphQl).to_string()),
-            grpc_service,
-            grpc_rpc,
-            file: Some(response),
+            authentication: self.authentication,
+            with_dynamic_vars: Some(self.with_dynamic_vars),
+            response: Some(response),
         }
     }
 
@@ -137,6 +127,8 @@ impl fmt::Display for MocksError {
         }
     }
 }
+
+impl std::error::Error for MocksError {}
 
 /// Reads the text of a mocks file. A JSON file that is a Postman collection is converted.
 pub fn parse(content: &[u8], syntax: Syntax) -> Result<Parsed, MocksError> {
@@ -198,7 +190,7 @@ async fn register_all(
     endpoints: &Endpoints,
     grpc_registry: &GrpcRegistry,
 ) -> Result<Loaded, MocksError> {
-    let mut forms = Vec::with_capacity(parsed.entries.len());
+    let mut registrations = Vec::with_capacity(parsed.entries.len());
 
     for (index, entry) in parsed.entries.iter().enumerate() {
         let refused = |reason: String| MocksError::Entry { position: index + 1, path: entry.path.clone(), reason };
@@ -210,24 +202,24 @@ async fn register_all(
         let response = read_response(&entry.response, directory)
             .await
             .map_err(refused)?;
-        let form = entry.clone().into_form(response);
+        // Checked once: what is stored below is the endpoint this builds.
+        let registration = entry
+            .clone()
+            .into_request(response)
+            .validate(None, endpoints.data_dir())
+            .map_err(|error| refused(error.to_string()))?;
 
-        // Cloning the form shares the response bytes, it does not copy them.
-        if let Err(error) = form.clone().validate(None, endpoints.data_dir()) {
-            return Err(refused(error.reason().to_string()));
-        }
-
-        forms.push((index + 1, form));
+        registrations.push((index + 1, registration));
     }
 
-    let registered = forms.len();
+    let registered = registrations.len();
 
-    for (position, form) in forms {
-        let path = form.path.clone().unwrap_or_default();
+    for (position, registration) in registrations {
+        let path = registration.path.clone();
 
-        register(form, endpoints, grpc_registry)
+        store(registration, None, endpoints, grpc_registry)
             .await
-            .map_err(|error| MocksError::Entry { position, path, reason: error.reason().to_string() })?;
+            .map_err(|error| MocksError::Entry { position, path, reason: error.to_string() })?;
     }
 
     Ok(Loaded { registered, warnings: parsed.warnings })

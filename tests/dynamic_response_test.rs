@@ -3,7 +3,7 @@ use bytes::Bytes;
 use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::time::Instant;
-use warp::http::StatusCode;
+use warp::http::{Method, StatusCode};
 use warp::test::request;
 use warp::{Filter, Rejection, Reply};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
@@ -16,7 +16,7 @@ const BASIC_USER_PASS: &str = "Basic dXNlcjpwYXNz"; // user:pass
 fn endpoint(body: MockBody, method: &str) -> Endpoint {
     Endpoint {
         body,
-        method: vec![method.to_string()],
+        method: vec![method.parse().expect("the method is an HTTP method")],
         group: None,
         file: String::new(),
         status_code: Some(200),
@@ -198,7 +198,7 @@ async fn test_rate_limit_exceeded() {
 #[tokio::test]
 async fn test_rate_limit_is_counted_per_method() {
     let mut limited = rest_endpoint("uploads/file.json");
-    limited.method = vec!["GET".to_string(), "POST".to_string()];
+    limited.method = vec![Method::GET, Method::POST];
     limited.rate_limit = Some(RateLimit { requests: 1, window_ms: 60_000 });
     let filter = routes(vec![("/rate-limited", limited)]);
 

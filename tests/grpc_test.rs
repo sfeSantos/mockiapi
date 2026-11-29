@@ -1,9 +1,17 @@
 use std::sync::Arc;
-use serde_json::json;
-use warp::http::StatusCode;
-use mockiapi::handlers::grpc::grpc_handler;
+use serde_json::{json, Value};
+use warp::http::{Response, StatusCode};
+use warp::hyper::Body;
+use mockiapi::handlers::grpc::respond;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
-use mockiapi::models::grpc::{GrpcMockRequest, GrpcMockResponse};
+use mockiapi::models::grpc::GrpcMockResponse;
+
+/// Sends a call the way a client does: as a JSON body naming the service and the RPC.
+async fn call(registry: &GrpcRegistry, service: &str, rpc: &str, request: Value) -> Response<Body> {
+    let body = serde_json::to_vec(&json!({ "service": service, "rpc": rpc, "request": request })).unwrap();
+
+    respond(&body, registry).await.unwrap()
+}
 
 #[tokio::test]
 async fn test_grpc_handler_success() {
@@ -19,14 +27,7 @@ async fn test_grpc_handler_success() {
         }
     );
 
-    let req = GrpcMockRequest {
-        service: "UserService".into(),
-        method: "GetUser".into(),
-        input: json!({"user_id": 1}),
-    };
-
-    let boxed_reply = grpc_handler(req, registry.clone()).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "UserService", "GetUser", json!({"user_id": 1})).await;
     
     assert_eq!(res.status(), StatusCode::OK);
 
@@ -40,14 +41,7 @@ async fn test_grpc_handler_success() {
 async fn test_grpc_handler_not_found() {
     let registry = Arc::new(GrpcRegistry::new());
 
-    let req = GrpcMockRequest {
-        service: "UserService".into(),
-        method: "NonExistingMethod".into(),
-        input: json!({}),
-    };
-
-    let boxed_reply = grpc_handler(req, registry.clone()).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "UserService", "NonExistingMethod", json!({})).await;
 
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
@@ -71,15 +65,8 @@ async fn test_grpc_handler_with_delay() {
         }
     );
 
-    let req = GrpcMockRequest {
-        service: "UserService".into(),
-        method: "DelayedResponse".into(),
-        input: json!({}),
-    };
-
     let start = std::time::Instant::now();
-    let boxed_reply = grpc_handler(req, registry.clone()).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "UserService", "DelayedResponse", json!({})).await;
     let duration = start.elapsed();
 
     assert!(duration.as_millis() >= 200);
@@ -100,14 +87,7 @@ async fn test_grpc_handler_custom_status_code() {
         }
     );
 
-    let req = GrpcMockRequest {
-        service: "UserService".into(),
-        method: "ConflictCase".into(),
-        input: json!({}),
-    };
-
-    let boxed_reply = grpc_handler(req, registry.clone()).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "UserService", "ConflictCase", json!({})).await;
 
     assert_eq!(res.status(), StatusCode::CONFLICT);
 }
@@ -116,14 +96,7 @@ async fn test_grpc_handler_custom_status_code() {
 async fn test_empty_service_and_method() {
     let registry = Arc::new(GrpcRegistry::new());
 
-    let req = GrpcMockRequest {
-        service: "".into(),
-        method: "".into(),
-        input: json!({}),
-    };
-
-    let boxed_reply = grpc_handler(req, registry).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "", "", json!({})).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
@@ -137,14 +110,7 @@ async fn test_null_input_payload() {
         status: Some(200),
     });
 
-    let req = GrpcMockRequest {
-        service: "TestService".into(),
-        method: "NullInput".into(),
-        input: serde_json::Value::Null,
-    };
-
-    let boxed_reply = grpc_handler(req, registry).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "TestService", "NullInput", serde_json::Value::Null).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
 
@@ -158,14 +124,7 @@ async fn test_input_with_extra_fields() {
         status: Some(200),
     });
 
-    let req = GrpcMockRequest {
-        service: "TestService".into(),
-        method: "ExtraFields".into(),
-        input: json!({"field1": "value", "extra": 123}),
-    };
-
-    let boxed_reply = grpc_handler(req, registry).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "TestService", "ExtraFields", json!({"field1": "value", "extra": 123})).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
 
@@ -180,13 +139,6 @@ async fn test_large_input_payload() {
     });
 
     let big_string = "x".repeat(100_000);
-    let req = GrpcMockRequest {
-        service: "TestService".into(),
-        method: "LargePayload".into(),
-        input: json!({ "blob": big_string }),
-    };
-
-    let boxed_reply = grpc_handler(req, registry).await.unwrap();
-    let res = warp::reply::Reply::into_response(boxed_reply);
+    let res = call(&registry, "TestService", "LargePayload", json!({ "blob": big_string })).await;
     assert_eq!(res.status(), StatusCode::OK);
 }

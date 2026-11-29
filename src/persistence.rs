@@ -5,6 +5,7 @@
 //! registered, changed or deleted, and read once at startup. Serving a mock request never
 //! touches it.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,9 +14,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::Mutex;
-use crate::handlers::multipart::{Registration, RegistrationForm};
+use crate::handlers::registration::{Protocol, Registration, RegistrationRequest};
 use crate::middlewares::grpc_registry::GrpcRegistry;
-use crate::models::{AuthData, EndpointKind, Endpoints, MockBody, RateLimit};
+use crate::models::{AuthData, EndpointKind, Endpoints, RateLimit, RegistrationError};
 use crate::routing::Route;
 
 /// Name of the file the server keeps its endpoints in, next to their response files in the
@@ -52,9 +53,9 @@ fn file_name(file: &str) -> &str {
 
 /// The whole file.
 #[derive(Debug, Serialize, Deserialize)]
-struct StoredEndpoints {
+struct StoredEndpoints<'routes> {
     version: u32,
-    endpoints: Vec<StoredEndpoint>,
+    endpoints: Vec<StoredEndpoint<'routes>>,
 }
 
 /// Only the version, read first so that a file from a newer server is named as such
@@ -68,21 +69,24 @@ struct Versioned {
 ///
 /// The response itself stays in its own file. For a gRPC mock the service and the RPC are
 /// kept too, since the answers of the registry are built from them.
+///
+/// Written, it borrows everything from the route it describes. Read from the file, it owns
+/// its text, which is why what is read lives as long as it is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredEndpoint {
+pub struct StoredEndpoint<'route> {
     id: u64,
-    path: String,
+    path: Cow<'route, str>,
     #[serde(rename = "type")]
     kind: EndpointKind,
-    method: Vec<String>,
+    method: Vec<Cow<'route, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    group: Option<String>,
+    group: Option<Cow<'route, str>>,
     /// The name of the response file. A version 1 file has a path here.
-    file: String,
+    file: Cow<'route, str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    authentication: Option<AuthData>,
+    authentication: Option<Cow<'route, AuthData>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delay: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,33 +94,33 @@ pub struct StoredEndpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     with_dynamic_vars: Option<bool>,
     #[serde(default, rename = "grpcService", skip_serializing_if = "Option::is_none")]
-    grpc_service: Option<String>,
+    grpc_service: Option<Cow<'route, str>>,
     #[serde(default, rename = "grpcRPC", skip_serializing_if = "Option::is_none")]
-    grpc_rpc: Option<String>,
+    grpc_rpc: Option<Cow<'route, str>>,
 }
 
-impl StoredEndpoint {
-    fn of(route: &Route) -> Self {
+impl<'route> StoredEndpoint<'route> {
+    fn of(route: &'route Route) -> Self {
         let endpoint = &route.endpoint;
-        let (grpc_service, grpc_rpc) = match &endpoint.body {
-            MockBody::Grpc { service, rpc } => (Some(service.clone()), Some(rpc.clone())),
-            MockBody::Raw(_) | MockBody::GraphQl(_) => (None, None),
-        };
+        let (grpc_service, grpc_rpc) = endpoint.grpc_target().unzip();
 
         Self {
             id: route.id,
-            path: route.path.clone(),
+            path: Cow::Borrowed(&route.path),
             kind: endpoint.kind(),
-            method: endpoint.method.clone(),
-            group: endpoint.group.clone(),
-            file: file_name(&endpoint.file).to_string(),
+            method: endpoint.method
+                .iter()
+                .map(|method| Cow::Borrowed(method.as_str()))
+                .collect(),
+            group: endpoint.group.as_deref().map(Cow::Borrowed),
+            file: Cow::Borrowed(file_name(&endpoint.file)),
             status_code: endpoint.status_code,
-            authentication: endpoint.authentication.clone(),
+            authentication: endpoint.authentication.as_ref().map(Cow::Borrowed),
             delay: endpoint.delay,
-            rate_limit: endpoint.rate_limit.clone(),
+            rate_limit: endpoint.rate_limit,
             with_dynamic_vars: endpoint.with_dynamic_vars,
-            grpc_service,
-            grpc_rpc,
+            grpc_service: grpc_service.map(Cow::Borrowed),
+            grpc_rpc: grpc_rpc.map(Cow::Borrowed),
         }
     }
 
@@ -138,9 +142,9 @@ impl StoredEndpoint {
         let response = fs::read(&file)
             .await
             .map_err(|error| format!("the response file {file} could not be read: {error}"))?;
-        let mut registration = self.into_form(Bytes::from(response))
-            .validate(None, data_dir)
-            .map_err(|error| error.reason().to_string())?;
+        let mut registration = self.into_request(Bytes::from(response))
+            .and_then(|request| request.validate(None, data_dir))
+            .map_err(|error| error.to_string())?;
 
         registration.endpoint.file = file;
         registration.upload = None;
@@ -148,24 +152,29 @@ impl StoredEndpoint {
         Ok(registration)
     }
 
-    /// The endpoint as the form the dashboard would send for it.
-    fn into_form(self, response: Bytes) -> RegistrationForm {
-        RegistrationForm {
-            id: None,
-            path: Some(self.path),
-            group: self.group,
-            methods: Some(self.method.join(",")),
-            status_code: self.status_code.map(|code| code.to_string()),
-            delay: self.delay.map(|delay| delay.to_string()),
-            rate_limit: self.rate_limit.map(|limit| format!("{}/{}", limit.requests, limit.window_ms)),
-            authentication: self.authentication
-                .and_then(|authentication| serde_json::to_string(&authentication).ok()),
-            with_dynamic_vars: self.with_dynamic_vars.map(|flag| flag.to_string()),
-            is_graphql: Some((self.kind == EndpointKind::GraphQl).to_string()),
-            grpc_service: self.grpc_service,
-            grpc_rpc: self.grpc_rpc,
-            file: Some(response),
-        }
+    /// What the endpoint asks to register, with the response it was saved with.
+    fn into_request(self, response: Bytes) -> Result<RegistrationRequest, RegistrationError> {
+        let protocol = Protocol::from_fields(
+            self.grpc_service.map(Cow::into_owned),
+            self.grpc_rpc.map(Cow::into_owned),
+            self.kind == EndpointKind::GraphQl,
+        )?;
+
+        Ok(RegistrationRequest {
+            path: self.path.into_owned(),
+            methods: self.method
+                .into_iter()
+                .map(Cow::into_owned)
+                .collect(),
+            group: self.group.map(Cow::into_owned),
+            protocol,
+            status_code: self.status_code,
+            delay: self.delay,
+            rate_limit: self.rate_limit,
+            authentication: self.authentication.map(Cow::into_owned),
+            with_dynamic_vars: self.with_dynamic_vars,
+            response: Some(response),
+        })
     }
 }
 
@@ -191,6 +200,8 @@ impl fmt::Display for PersistenceError {
     }
 }
 
+impl std::error::Error for PersistenceError {}
+
 /// The saved endpoints as the text of the file.
 pub fn snapshot<'routes>(routes: impl Iterator<Item = &'routes Arc<Route>>) -> Vec<u8> {
     let stored = StoredEndpoints {
@@ -205,7 +216,7 @@ pub fn snapshot<'routes>(routes: impl Iterator<Item = &'routes Arc<Route>>) -> V
 }
 
 /// Reads the text of the file.
-pub fn parse(content: &[u8]) -> Result<Vec<StoredEndpoint>, PersistenceError> {
+pub fn parse(content: &[u8]) -> Result<Vec<StoredEndpoint<'static>>, PersistenceError> {
     let invalid = |error: serde_json::Error| PersistenceError::Invalid(error.to_string());
     let versioned: Versioned = serde_json::from_slice(content).map_err(invalid)?;
 
@@ -236,7 +247,7 @@ impl EndpointsFile {
     }
 
     /// The endpoints the file holds. A file that does not exist yet holds none.
-    pub async fn read(&self) -> Result<Vec<StoredEndpoint>, PersistenceError> {
+    pub async fn read(&self) -> Result<Vec<StoredEndpoint<'static>>, PersistenceError> {
         match fs::read(&self.path).await {
             Ok(content) => parse(&content),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -296,7 +307,7 @@ pub async fn restore(endpoints: &Endpoints, grpc_registry: &GrpcRegistry) -> Res
         match stored.registration(endpoints.data_dir()).await {
             Ok(registration) => {
                 if let Some(grpc) = registration.grpc {
-                    grpc_registry.register_mock(&grpc.service, &grpc.rpc, grpc.response);
+                    grpc_registry.register_mock(grpc.service, grpc.rpc, grpc.response);
                 }
 
                 endpoints.insert(registration.path, registration.endpoint, Some(id));
@@ -313,7 +324,7 @@ pub async fn restore(endpoints: &Endpoints, grpc_registry: &GrpcRegistry) -> Res
 mod tests {
     use super::*;
 
-    fn stored(content: &str) -> Result<Vec<StoredEndpoint>, PersistenceError> {
+    fn stored(content: &str) -> Result<Vec<StoredEndpoint<'static>>, PersistenceError> {
         parse(content.as_bytes())
     }
 
@@ -350,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn form_of_a_stored_endpoint_carries_its_settings() {
+    fn request_of_a_stored_endpoint_carries_its_settings() {
         let endpoint = stored(
             r#"{ "version": 1, "endpoints": [ {
                 "id": 1, "path": "/users", "type": "GraphQL", "method": ["POST"], "file": "uploads/users.json",
@@ -359,14 +370,31 @@ mod tests {
         )
         .unwrap()
         .remove(0);
-        let form = endpoint.into_form(Bytes::from_static(b"{}"));
+        let request = endpoint.into_request(Bytes::from_static(b"{}")).unwrap();
 
-        assert_eq!(form.methods.as_deref(), Some("POST"));
-        assert_eq!(form.status_code.as_deref(), Some("201"));
-        assert_eq!(form.delay.as_deref(), Some("50"));
-        assert_eq!(form.rate_limit.as_deref(), Some("2/500"));
-        assert_eq!(form.is_graphql.as_deref(), Some("true"));
-        assert_eq!(form.with_dynamic_vars, None);
+        assert_eq!(request.path, "/users");
+        assert_eq!(request.methods, ["POST"]);
+        assert_eq!(request.protocol, Protocol::GraphQl);
+        assert_eq!(request.status_code, Some(201));
+        assert_eq!(request.delay, Some(50));
+        assert_eq!(request.rate_limit, Some(RateLimit { requests: 2, window_ms: 500 }));
+        assert_eq!(request.with_dynamic_vars, None);
+        assert_eq!(request.response.as_deref(), Some(b"{}".as_slice()));
+    }
+
+    #[test]
+    fn grpc_endpoint_is_stored_with_its_service_and_rpc() {
+        let endpoint = stored(
+            r#"{ "version": 2, "endpoints": [ {
+                "id": 1, "path": "/grpc", "type": "gRPC", "method": ["POST"], "file": "book.json",
+                "grpcService": "Books", "grpcRPC": "GetBook"
+            } ] }"#,
+        )
+        .unwrap()
+        .remove(0);
+        let request = endpoint.into_request(Bytes::from_static(b"{}")).unwrap();
+
+        assert_eq!(request.protocol, Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() });
     }
 
     #[test]

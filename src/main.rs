@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
-use log::info;
 use warp::Filter;
+use mockiapi::access_log::access_log;
 use mockiapi::config::{self, Command, Environment, USAGE};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
@@ -41,26 +41,11 @@ async fn main() {
         endpoints.save().await;
     }
 
-    let log = warp::log::custom(|info| {
-        info!("{} - {} {} {} [{}] {:?}",
-            info.remote_addr()
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            info.method(),
-            info.path(),
-            info.status(),
-            info.elapsed().as_millis(),
-            info.request_headers()
-        );
-    });
-    let static_files = dashboard_routes()
-        .with(warp::log("static_files"));
-
     let routes = admin_routes(endpoints.clone(), Arc::clone(&registry))
-        .or(static_files)
+        .or(dashboard_routes())
         .or(mock_routes(endpoints, registry))
         .with(warp::cors().allow_any_origin())
-        .with(log);
+        .with(access_log());
 
     let address = SocketAddr::from(([0, 0, 0, 0], port));
     // Binding first means the line below is only printed once the port is really taken.
