@@ -1,3 +1,4 @@
+use std::path::Path;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
@@ -5,9 +6,7 @@ use warp::http::StatusCode;
 use warp::multipart::{FormData, Part};
 use crate::models::grpc::GrpcMockResponse;
 use crate::models::{AuthData, Endpoint, EndpointKind, MockBody, RateLimit, RegistrationError};
-
-/// Directory the uploaded mock files are written to, relative to the working directory.
-pub const UPLOADS_DIR: &str = "uploads";
+use crate::persistence::response_file;
 
 const DEFAULT_STATUS_CODE: u16 = 200;
 
@@ -114,7 +113,8 @@ impl RegistrationForm {
     ///
     /// `previous` is the registration this one takes the place of, when there is one.
     /// A form that comes without a file then keeps its response and replaces the rest.
-    pub fn validate(self, previous: Option<&Endpoint>) -> Result<Registration, RegistrationError> {
+    /// `data_dir` is where the response of a form that brings a file will be written.
+    pub fn validate(self, previous: Option<&Endpoint>, data_dir: &Path) -> Result<Registration, RegistrationError> {
         let path = non_empty(self.path)
             .filter(|path| path.starts_with('/'))
             .ok_or(RegistrationError::Invalid("path is required and must start with /"))?;
@@ -170,7 +170,7 @@ impl RegistrationForm {
             body,
             method,
             group,
-            file: format!("{UPLOADS_DIR}/{}.json", Uuid::new_v4()),
+            file: response_file(data_dir, &format!("{}.json", Uuid::new_v4())),
             status_code: Some(status_code),
             authentication,
             delay,
@@ -306,6 +306,10 @@ pub async fn part_bytes(part: Part) -> Result<Bytes, RegistrationError> {
 mod tests {
     use super::*;
 
+    fn data_dir() -> &'static Path {
+        Path::new("uploads")
+    }
+
     fn form() -> RegistrationForm {
         RegistrationForm {
             path: Some("/api/hello".to_string()),
@@ -316,12 +320,12 @@ mod tests {
     }
 
     fn reason(form: RegistrationForm) -> &'static str {
-        form.validate(None).unwrap_err().reason()
+        form.validate(None, data_dir()).unwrap_err().reason()
     }
 
     #[test]
     fn minimal_form_registers_an_open_rest_endpoint() {
-        let registration = form().validate(None).unwrap();
+        let registration = form().validate(None, data_dir()).unwrap();
 
         assert_eq!(registration.path, "/api/hello");
         assert_eq!(registration.endpoint.kind(), EndpointKind::Rest);
@@ -343,7 +347,7 @@ mod tests {
             grpc_rpc: Some(String::new()),
             ..form()
         }
-        .validate(None)
+        .validate(None, data_dir())
         .unwrap();
 
         assert_eq!(registration.endpoint.kind(), EndpointKind::Rest);
@@ -355,7 +359,7 @@ mod tests {
     #[test]
     fn methods_are_trimmed_and_uppercased() {
         let registration = RegistrationForm { methods: Some("get, post,".to_string()), ..form() }
-            .validate(None)
+            .validate(None, data_dir())
             .unwrap();
 
         assert_eq!(registration.endpoint.method, ["GET", "POST"]);
@@ -364,10 +368,10 @@ mod tests {
     #[test]
     fn group_is_trimmed_and_an_empty_one_means_none() {
         let grouped = RegistrationForm { group: Some(" users ".to_string()), ..form() }
-            .validate(None)
+            .validate(None, data_dir())
             .unwrap();
         let ungrouped = RegistrationForm { group: Some("  ".to_string()), ..form() }
-            .validate(None)
+            .validate(None, data_dir())
             .unwrap();
 
         assert_eq!(grouped.endpoint.group.as_deref(), Some("users"));
@@ -389,7 +393,7 @@ mod tests {
     #[test]
     fn rate_limit_is_read_as_requests_per_window() {
         let registration = RegistrationForm { rate_limit: Some("10/1000".to_string()), ..form() }
-            .validate(None)
+            .validate(None, data_dir())
             .unwrap();
         let rate_limit = registration.endpoint.rate_limit.unwrap();
 
@@ -408,7 +412,7 @@ mod tests {
             file: Some(Bytes::from_static(br#"{"id":"b123"}"#)),
             ..form()
         }
-        .validate(None)
+        .validate(None, data_dir())
         .unwrap();
         let grpc = registration.grpc.unwrap();
 
@@ -447,11 +451,11 @@ mod tests {
 
         assert!(reason(graphql).contains("valid JSON"));
         assert!(reason(grpc).contains("valid JSON"));
-        assert!(rest.validate(None).is_ok());
+        assert!(rest.validate(None, data_dir()).is_ok());
     }
 
     fn registered(form: RegistrationForm) -> Endpoint {
-        form.validate(None).unwrap().endpoint
+        form.validate(None, data_dir()).unwrap().endpoint
     }
 
     #[test]
@@ -468,7 +472,7 @@ mod tests {
             ..form()
         };
 
-        let registration = update.validate(Some(&previous)).unwrap();
+        let registration = update.validate(Some(&previous), data_dir()).unwrap();
 
         assert!(registration.upload.is_none());
         assert_eq!(registration.endpoint.file, previous.file);
@@ -483,7 +487,7 @@ mod tests {
         let previous = registered(form());
         let update = RegistrationForm { file: Some(Bytes::from_static(b"[]")), ..form() };
 
-        let registration = update.validate(Some(&previous)).unwrap();
+        let registration = update.validate(Some(&previous), data_dir()).unwrap();
 
         assert_eq!(registration.upload.as_deref(), Some(b"[]".as_slice()));
         assert_ne!(registration.endpoint.file, previous.file);
@@ -496,8 +500,8 @@ mod tests {
         let as_graphql = RegistrationForm { file: None, is_graphql: Some("true".to_string()), ..form() };
         let as_rest = RegistrationForm { file: None, ..form() };
 
-        assert!(as_graphql.validate(Some(&rest)).unwrap_err().reason().contains("type"));
-        assert!(as_rest.validate(Some(&graphql)).unwrap_err().reason().contains("type"));
+        assert!(as_graphql.validate(Some(&rest), data_dir()).unwrap_err().reason().contains("type"));
+        assert!(as_rest.validate(Some(&graphql), data_dir()).unwrap_err().reason().contains("type"));
     }
 
     #[test]
@@ -510,6 +514,6 @@ mod tests {
         let previous = registered(grpc_form());
         let update = RegistrationForm { file: None, ..grpc_form() };
 
-        assert!(update.validate(Some(&previous)).unwrap_err().reason().contains("gRPC"));
+        assert!(update.validate(Some(&previous), data_dir()).unwrap_err().reason().contains("gRPC"));
     }
 }

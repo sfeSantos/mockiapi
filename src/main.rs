@@ -5,17 +5,16 @@ use std::sync::Arc;
 use log::info;
 use warp::Filter;
 use mockiapi::config::{self, Command, Environment, USAGE};
-use mockiapi::handlers::multipart::UPLOADS_DIR;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
-use mockiapi::persistence::{self, ENDPOINTS_FILE};
+use mockiapi::persistence;
 use mockiapi::models::Endpoints;
 use mockiapi::routes::{admin_routes, dashboard_routes, mock_routes};
 
 #[tokio::main]
 async fn main() {
-    let (port, mocks_file, persist) = match config::parse(std::env::args().skip(1), Environment::read()) {
-        Ok(Command::Serve { port, mocks, persist }) => (port, mocks, persist),
+    let (port, mocks_file, data_dir, persist) = match config::parse(std::env::args().skip(1), Environment::read()) {
+        Ok(Command::Serve { port, mocks, data_dir, persist }) => (port, mocks, data_dir, persist),
         Ok(Command::Help) => {
             println!("{USAGE}");
             return;
@@ -28,12 +27,9 @@ async fn main() {
 
     env_logger::init();
 
-    // The directory is not part of the release binary or the Docker image.
-    tokio::fs::create_dir_all(UPLOADS_DIR)
-        .await
-        .expect("the uploads directory could not be created");
+    create_data_dir(&data_dir).await;
 
-    let endpoints = if persist { Endpoints::saved_in(ENDPOINTS_FILE) } else { Endpoints::default() };
+    let endpoints = if persist { Endpoints::kept_in(&data_dir) } else { Endpoints::in_memory(&data_dir) };
     let registry = Arc::new(GrpcRegistry::new());
 
     // Before the port is opened, so the first request already finds the endpoints.
@@ -81,9 +77,25 @@ async fn main() {
     server.await;
 }
 
+/// Creates the directory the endpoints and their responses are kept in, which is not part
+/// of the release binary or the Docker image. Stops the process when it cannot be created:
+/// no endpoint could be registered without it.
+async fn create_data_dir(data_dir: &Path) {
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        eprintln!("error: could not create the data directory {}: {error}", data_dir.display());
+        eprintln!("Choose another one with --data-dir <DIR>.");
+        exit(1);
+    }
+}
+
 /// Registers the endpoints an earlier run saved, or stops the process when their file cannot
 /// be read: starting empty would write over it at the next change.
 async fn restore_endpoints(endpoints: &Endpoints, registry: &GrpcRegistry) {
+    let saved_file = endpoints.saved_file()
+        .map(|file| file.path().to_path_buf())
+        .unwrap_or_default();
+    let saved_file = saved_file.display();
+
     match persistence::restore(endpoints, registry).await {
         Ok(restored) => {
             for skipped in &restored.skipped {
@@ -91,11 +103,11 @@ async fn restore_endpoints(endpoints: &Endpoints, registry: &GrpcRegistry) {
             }
 
             if restored.loaded > 0 {
-                println!(".: Restored {} endpoints from {ENDPOINTS_FILE}", restored.loaded);
+                println!(".: Restored {} endpoints from {saved_file}", restored.loaded);
             }
         }
         Err(error) => {
-            eprintln!("error: could not restore the endpoints saved in {ENDPOINTS_FILE}: {error}");
+            eprintln!("error: could not restore the endpoints saved in {saved_file}: {error}");
             eprintln!("Fix or remove the file, or start without it with --no-persist.");
             exit(1);
         }

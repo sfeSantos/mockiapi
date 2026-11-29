@@ -5,7 +5,11 @@ services:
     ports:
       - "3001:3001"
     restart: unless-stopped
-    # Where the endpoints and their responses are saved. Without it they go away with the container.
+    # Where the endpoints and their responses are saved. Without the volume they go away with
+    # the container. The two paths go together. An image older than 0.1.10 does not read the
+    # variable and always writes to /app/uploads.
+    environment:
+      DATA_DIR: /app/uploads
     volumes:
       - mockiapi-data:/app/uploads
 

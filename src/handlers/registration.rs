@@ -23,7 +23,7 @@ pub async fn register(
 ) -> Result<u64, RegistrationError> {
     let target = form.target()?;
     let previous = previous_registration(&form, target, endpoints)?;
-    let registration = form.validate(previous.as_deref().map(|route| &route.endpoint))?;
+    let registration = form.validate(previous.as_deref().map(|route| &route.endpoint), endpoints.data_dir())?;
 
     if let Some(upload) = &registration.upload {
         fs::write(&registration.endpoint.file, upload)
@@ -95,7 +95,7 @@ pub fn forget_grpc_mocks(removed: &[Arc<Route>], endpoints: &Endpoints, grpc_reg
     }
 }
 
-/// `file` holds the full relative path the upload was written to.
+/// `file` holds the path the upload was written to, data directory included.
 pub async fn remove_upload(file: &str) {
     if fs::remove_file(file).await.is_err() {
         log::info!("Failed to delete file: {}", file);

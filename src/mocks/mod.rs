@@ -213,7 +213,7 @@ async fn register_all(
         let form = entry.clone().into_form(response);
 
         // Cloning the form shares the response bytes, it does not copy them.
-        if let Err(error) = form.clone().validate(None) {
+        if let Err(error) = form.clone().validate(None, endpoints.data_dir()) {
             return Err(refused(error.reason().to_string()));
         }
 
