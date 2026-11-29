@@ -76,7 +76,7 @@ The script builds the dashboard into `frontend/dist`, builds the server with the
 | macOS, Intel | [mockiapi-macos-amd64](https://github.com/sfeSantos/mockiapi/releases/latest/download/mockiapi-macos-amd64) |
 | Windows | [mockiapi-windows-amd64](https://github.com/sfeSantos/mockiapi/releases/latest/download/mockiapi-windows-amd64) (add the `.exe` extension after downloading) |
 
-The Linux ARM and macOS Intel binaries start with the release after 0.1.9. In 0.1.9 itself, `mockiapi-macos-amd64` is an Apple Silicon binary under the wrong name, so on an Intel Mac build [from source](#from-source) until the next release.
+The Linux ARM and macOS Intel binaries start with 0.2.0. In 0.1.9 itself, `mockiapi-macos-amd64` is an Apple Silicon binary under the wrong name, so on an Intel Mac use 0.2.0 or later.
 
 ```bash
 chmod +x mockiapi-linux-amd64
@@ -832,8 +832,8 @@ A push to `main` builds and tests, and publishes nothing. A release is made by a
 2. Tag that commit with the same number and push the tag:
 
 ```bash
-git tag v0.1.9
-git push origin v0.1.9
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The workflow then checks that the tag matches `Cargo.toml`, creates a GitHub release named after the tag with notes generated from the merged pull requests, attaches the binaries to it (Linux and macOS for both amd64 and arm64, Windows for amd64), and publishes the crate to crates.io. The crate goes last, because a version published there cannot be replaced.
