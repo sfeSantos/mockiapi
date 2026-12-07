@@ -680,6 +680,24 @@ async fn test_graphql_endpoint_fills_its_mock_from_the_arguments_and_the_variabl
 }
 
 #[tokio::test]
+async fn test_graphql_endpoint_fills_its_mock_from_an_input_object_sent_in_a_variable() {
+    let filter = routes(vec![("/api/graphql", templated_graphql_endpoint(CREATE_USER_TEMPLATE))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({
+            "query": "mutation createUser($input: UserInput!) { createUser(input: $input) { id name } }",
+            "variables": { "input": { "id": 7, "name": "Ana" } },
+        }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.body(), r#"{"data":{"createUser":{"id":7,"name":"Ana"}}}"#);
+}
+
+#[tokio::test]
 async fn test_graphql_endpoint_with_dynamic_variables_rejects_fragments_that_fan_out() {
     let filter = routes(vec![("/api/graphql", templated_graphql_endpoint(CREATE_USER_TEMPLATE))]);
 

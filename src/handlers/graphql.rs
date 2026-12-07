@@ -241,8 +241,8 @@ type SentVariables<'request> = HashMap<Text<'request>, &'request RawValue>;
 
 /// Gathers the values the template of an operation can refer to: the top-level fields of
 /// the `variables` of the request, then the arguments of the root fields, which win when a
-/// name is in both. The fields of an input object given as an argument are read as if each
-/// were an argument.
+/// name is in both. The fields of an input object given as an argument, written in the
+/// query or sent in a variable, are read as if each were an argument.
 fn operation_variables<'document, 'query: 'document>(
     variables: Option<&'document RawValue>,
     selection_set: &'document SelectionSet<'query, &'query str>,
@@ -279,6 +279,10 @@ fn insert_argument<'document, 'query: 'document>(
             values.insert(Cow::Borrowed(name), text);
         }
 
+        if let Argument::Variable(variable) = argument {
+            insert_variable_fields(values, sent, variable);
+        }
+
         return;
     };
 
@@ -286,6 +290,28 @@ fn insert_argument<'document, 'query: 'document>(
         if let Some(text) = argument_text(sent, value) {
             values.insert(Cow::Borrowed(*field), text);
         }
+    }
+}
+
+/// Reads the fields of an input object sent in a variable as an object written in the query
+/// is read: each top-level field as an argument of its own. A variable that holds anything
+/// else, or that the request did not send, adds nothing.
+fn insert_variable_fields<'document>(
+    values: &mut Variables<'document>,
+    sent: &SentVariables<'document>,
+    variable: &str,
+) {
+    // The text of a raw value starts at the value, so the first byte tells an object apart
+    // without parsing anything.
+    let Some(object) = sent.get(variable).filter(|value| value.get().starts_with('{')) else {
+        return;
+    };
+    let Some(fields) = json_fields(object.get().as_bytes()) else {
+        return;
+    };
+
+    for (field, value) in fields {
+        values.insert(field.0, field_text(value));
     }
 }
 

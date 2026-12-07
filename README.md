@@ -476,7 +476,7 @@ Where placeholder values come from, a later source winning over an earlier one:
 
 - top-level fields of the `variables` object of the request, by their own name
 - arguments of the root fields, by the argument name. `createUser(name: "Ana")` fills `{{name}}`, and so does `createUser(name: $userName)` with the value of `userName`
-- fields of an input object given as an argument, by the field name: `createUser(input: { email: "ana@example.com" })` fills `{{email}}`
+- fields of an input object given as an argument, by the field name: `createUser(input: { email: "ana@example.com" })` fills `{{email}}`. An input object sent in a variable is read the same way: `createUser(input: $input)` with `"variables": { "input": { "email": "ana@example.com" } }` fills `{{email}}`, and `{{input}}` with the whole object as JSON
 - `{{timestamp}}`, which is always the current UTC time
 
 How it behaves at the edges:
@@ -487,7 +487,7 @@ How it behaves at the edges:
 - When the filled `data` is not valid JSON, the answer is `500 The mock is not valid JSON once its placeholders are filled`. That is what happens to a bare placeholder with no value, or to text written into one. The whole `data` is filled before the selection is applied, so this also holds for a field the request did not select.
 - Values are not escaped, as in a REST mock: a string with a `"` in it breaks the string it is written into.
 - Only the arguments of root fields are read. Arguments of nested fields are not.
-- There are no dotted paths such as `{{input.name}}`. An argument that names a variable holding an object, as in `createUser(input: $input)`, fills `{{input}}` with the whole object as JSON and not its fields one by one.
+- There are no dotted paths such as `{{input.name}}`, and only the top level of an input object is read: in `createUser(input: { address: { city: "Anytown" } })`, or the same object sent in a variable, `{{address}}` is filled with the inner object as JSON and `{{city}}` is not filled.
 - Turning **Dynamic Vars** off for an endpoint without sending its file again is refused when the file has a bare placeholder.
 
 A longer sample file is in `uploads/graphql.json`.
