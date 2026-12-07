@@ -562,3 +562,100 @@ async fn test_group_is_listed_with_the_endpoint() {
     assert_eq!(listed[0]["group"], "users");
     assert_eq!(listed[1]["group"], Value::Null);
 }
+
+const GRAPHQL_TEMPLATE: &str =
+    r#"{ "mutation": { "createUser": { "data": { "createUser": { "id": {{id}}, "name": "{{name}}" } } } } }"#;
+const CREATE_USER_CALL: &str = r#"{
+    "query": "mutation createUser($name: String!) { createUser(id: 7, name: $name) { id name } }",
+    "variables": { "name": "Ana" }
+}"#;
+
+async fn call_graphql(
+    filter: &(impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static),
+    path: &str,
+    body: &str,
+) -> (StatusCode, String) {
+    let response = request()
+        .method("POST")
+        .path(path)
+        .body(body)
+        .reply(filter)
+        .await;
+
+    (response.status(), String::from_utf8_lossy(response.body()).into_owned())
+}
+
+#[tokio::test]
+async fn test_graphql_mock_with_bare_placeholders_is_registered_with_dynamic_variables() {
+    let endpoints = new_endpoints();
+    let filter = admin_and_mocks(endpoints.clone());
+
+    let status = register(
+        &filter,
+        &[
+            ("path", "/api/graphql"),
+            ("methods", "POST"),
+            ("isGraphQL", "true"),
+            ("with_dynamic_vars", "true"),
+            ("file", GRAPHQL_TEMPLATE),
+        ],
+    )
+    .await;
+    let answer = call_graphql(&filter, "/api/graphql", CREATE_USER_CALL).await;
+    delete(&filter, "/api/graphql").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, (StatusCode::OK, r#"{"data":{"createUser":{"id":7,"name":"Ana"}}}"#.to_string()));
+}
+
+#[tokio::test]
+async fn test_graphql_mock_with_bare_placeholders_is_rejected_without_dynamic_variables() {
+    let endpoints = new_endpoints();
+    let filter = admin(endpoints.clone());
+
+    let status = register(
+        &filter,
+        &[("path", "/api/graphql"), ("methods", "POST"), ("isGraphQL", "true"), ("file", GRAPHQL_TEMPLATE)],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(endpoints.is_empty());
+}
+
+#[tokio::test]
+async fn test_dynamic_variables_of_a_graphql_endpoint_change_without_a_new_file() {
+    let endpoints = new_endpoints();
+    let filter = admin_and_mocks(endpoints.clone());
+    let document = r#"{ "mutation": { "createUser": { "data": { "createUser": { "name": "{{name}}" } } } } }"#;
+    let fields = [("path", "/api/graphql/flip"), ("methods", "POST"), ("isGraphQL", "true")];
+
+    register(&filter, &[&fields[..], &[("file", document)]].concat()).await;
+    let as_uploaded = call_graphql(&filter, "/api/graphql/flip", CREATE_USER_CALL).await;
+    let turned_on = register(&filter, &[&fields[..], &[("with_dynamic_vars", "true")]].concat()).await;
+    let filled = call_graphql(&filter, "/api/graphql/flip", CREATE_USER_CALL).await;
+    let turned_off = register(&filter, &[&fields[..], &[("with_dynamic_vars", "false")]].concat()).await;
+    let as_uploaded_again = call_graphql(&filter, "/api/graphql/flip", CREATE_USER_CALL).await;
+    delete(&filter, "/api/graphql/flip").await;
+
+    assert_eq!(as_uploaded, (StatusCode::OK, r#"{"data":{"createUser":{"name":"{{name}}"}}}"#.to_string()));
+    assert_eq!(turned_on, StatusCode::OK);
+    assert_eq!(filled, (StatusCode::OK, r#"{"data":{"createUser":{"name":"Ana"}}}"#.to_string()));
+    assert_eq!(turned_off, StatusCode::OK);
+    assert_eq!(as_uploaded_again, as_uploaded);
+}
+
+#[tokio::test]
+async fn test_turning_dynamic_variables_off_is_rejected_when_the_mock_needs_them() {
+    let endpoints = new_endpoints();
+    let filter = admin_and_mocks(endpoints.clone());
+    let fields = [("path", "/api/graphql/needed"), ("methods", "POST"), ("isGraphQL", "true")];
+
+    register(&filter, &[&fields[..], &[("with_dynamic_vars", "true"), ("file", GRAPHQL_TEMPLATE)]].concat()).await;
+    let turned_off = register(&filter, &fields).await;
+    let still_filled = call_graphql(&filter, "/api/graphql/needed", CREATE_USER_CALL).await;
+    delete(&filter, "/api/graphql/needed").await;
+
+    assert_eq!(turned_off, StatusCode::BAD_REQUEST);
+    assert_eq!(still_filled, (StatusCode::OK, r#"{"data":{"createUser":{"id":7,"name":"Ana"}}}"#.to_string()));
+}

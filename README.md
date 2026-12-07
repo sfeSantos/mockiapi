@@ -231,6 +231,8 @@ Where placeholder values come from:
 - top-level fields of a JSON request body, so a `POST` with `{"name": "John"}` fills `{{name}}`
 - `{{timestamp}}`, which is always the current UTC time
 
+A GraphQL endpoint fills its placeholders from the variables and the arguments of the request instead. See [section 6](#fill-the-answer-from-the-request).
+
 How it behaves at the edges:
 
 - Without **Dynamic Vars** checked, the file is sent exactly as uploaded, placeholders included.
@@ -406,7 +408,7 @@ What the request has to look like:
 - Fragments, named and inline, are expanded where they are spread. There is no schema, so a type condition is not checked: every fragment applies.
 - A field with an alias is answered under the alias: `query getUser { identifier: id }` gives `{"data":{"identifier":"123"}}`.
 - `__typename` is answered only when the file has it. Add it to `data` if your client asks for it.
-- Arguments and variables are accepted by the parser and ignored. The answer depends only on the operation and the selected fields.
+- Arguments and variables do not choose the mock: that depends only on the operation and its first root field. With **Dynamic Vars** on they fill `{{name}}` placeholders in the answer, as described below. Without it they are ignored.
 
 An operation does not need a name that is in the file. With no name, or with a name the file does not have, the first root field picks the mock and the answer is nested under that field, as a GraphQL server would send it:
 
@@ -420,6 +422,61 @@ curl -X POST http://localhost:3001/api/graphql \
 ```
 
 The operation name is tried first, so `query getUser { id }` keeps its flat answer. Only the first root field is looked up: a second root field in the same operation is not answered. When neither the operation name nor the first root field is in the file, the answer is `404 Resource not found`.
+
+### Fill the answer from the request
+
+Register the endpoint with **Dynamic Vars** checked (`with_dynamic_vars=true`) and the `{{name}}` placeholders in a `data` are filled from the request before the selection is applied. Create `graphql-users.json`:
+
+```json
+{
+  "mutation": {
+    "createUser": {
+      "data": { "id": {{id}}, "name": "{{name}}", "email": "{{email}}", "createdAt": "{{timestamp}}" }
+    }
+  }
+}
+```
+
+```bash
+curl -X POST http://localhost:3001/register \
+  -F path=/api/graphql \
+  -F methods=POST \
+  -F isGraphQL=true \
+  -F with_dynamic_vars=true \
+  -F file=@graphql-users.json
+```
+
+```bash
+curl -X POST http://localhost:3001/api/graphql \
+  -d '{
+    "query": "mutation ($name: String!) { createUser(id: 7, name: $name, input: { email: \"ana@example.com\" }) { id name email } }",
+    "variables": { "name": "Ana" }
+  }'
+```
+
+```json
+{"data":{"createUser":{"id":7,"name":"Ana","email":"ana@example.com"}}}
+```
+
+That mutation has no name, so the root field `createUser` picked the mock. An operation whose name is in the file selects its root fields from `data`, so for `mutation createUser($name: String!) { createUser(name: $name) { name } }` the file needs the field inside: `"data": { "createUser": { "name": "{{name}}" } }`.
+
+Where placeholder values come from, a later source winning over an earlier one:
+
+- top-level fields of the `variables` object of the request, by their own name
+- arguments of the root fields, by the argument name. `createUser(name: "Ana")` fills `{{name}}`, and so does `createUser(name: $userName)` with the value of `userName`
+- fields of an input object given as an argument, by the field name: `createUser(input: { email: "ana@example.com" })` fills `{{email}}`
+- `{{timestamp}}`, which is always the current UTC time
+
+How it behaves at the edges:
+
+- A string fills the placeholder without its quotes and a number, a boolean, `null` or an enum value as it is written. A list, or an object inside an input object, is written as JSON, so it belongs in a bare placeholder: `"tags": {{tags}}`.
+- A bare placeholder such as `"id": {{id}}` is only accepted in the file when the endpoint has **Dynamic Vars** on. Without it the file has to be valid JSON, and placeholders inside strings are sent as they are.
+- A placeholder inside a string with no matching value is left in the answer as it is.
+- When the filled `data` is not valid JSON, the answer is `500 The mock is not valid JSON once its placeholders are filled`. That is what happens to a bare placeholder with no value, or to text written into one. The whole `data` is filled before the selection is applied, so this also holds for a field the request did not select.
+- Values are not escaped, as in a REST mock: a string with a `"` in it breaks the string it is written into.
+- Only the arguments of root fields are read. Arguments of nested fields are not.
+- There are no dotted paths such as `{{input.name}}`. An argument that names a variable holding an object, as in `createUser(input: $input)`, fills `{{input}}` with the whole object as JSON and not its fields one by one.
+- Turning **Dynamic Vars** off for an endpoint without sending its file again is refused when the file has a bare placeholder.
 
 A longer sample file is in `uploads/graphql.json`.
 
@@ -794,7 +851,7 @@ A volume can change its mount point at any time: nothing in it has to change, as
 | `delay` | no | Milliseconds |
 | `rate_limit` | no | `<requests>/<window in ms>` |
 | `authentication` | no | `{"username":"...","password":"..."}` or `{"tokenData":"..."}` |
-| `with_dynamic_vars` | no | `true` to replace `{{name}}` placeholders (REST only) |
+| `with_dynamic_vars` | no | `true` to replace `{{name}}` placeholders (REST and GraphQL) |
 | `isGraphQL` | no | `true` for a GraphQL endpoint |
 | `grpcService`, `grpcRPC` | no | Both set for a gRPC mock |
 

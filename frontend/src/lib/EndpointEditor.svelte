@@ -331,7 +331,7 @@
                     <small>Requests / window in ms</small>
                 </div>
 
-                {#if kind === 'REST'}
+                {#if kind !== 'gRPC'}
                     <div class="form-group wide">
                         <label class="check">
                             <input type="checkbox" id="with-dynamic-vars" bind:checked={draft.dynamicVars} />

@@ -1,15 +1,21 @@
 use std::borrow::Cow;
 use std::error::Error;
-use std::fmt;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt::{self, Write};
 use std::ops::ControlFlow;
 use graphql_parser::parse_query;
-use graphql_parser::query::{Definition, Field, FragmentDefinition, OperationDefinition, Selection, SelectionSet};
+use graphql_parser::query::{
+    Definition, Field, FragmentDefinition, OperationDefinition, Selection, SelectionSet, Value as Argument,
+};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use warp::http::{Response, StatusCode};
 use bytes::Bytes;
-use crate::models::MockError;
+use crate::middlewares::dynamic_vars::{field_text, json_fields, replace_variables, Text, Variables};
+use crate::models::{GraphQlMock, MockError};
 use crate::utils::json_response;
 
 /// The body is not a GraphQL query or mutation that can be answered: it does not parse,
@@ -25,20 +31,27 @@ impl fmt::Display for InvalidGraphQLRequest {
 
 impl Error for InvalidGraphQLRequest {}
 
+impl From<InvalidGraphQLRequest> for MockError {
+    fn from(_: InvalidGraphQLRequest) -> Self {
+        MockError::InvalidGraphQLRequest
+    }
+}
+
 #[derive(Deserialize)]
 struct GraphQLRequest<'a> {
     #[serde(borrow)]
     query: Cow<'a, str>,
     #[serde(borrow, default, rename = "operationName")]
     operation_name: Option<Cow<'a, str>>,
+    /// Kept as the text the request wrote. Only a mock with dynamic variables reads it.
+    #[serde(borrow, default)]
+    variables: Option<&'a RawValue>,
 }
 
-/// Answers a GraphQL request over HTTP from the mock document of an endpoint.
-pub fn respond(status: StatusCode, mock: &Value, body: &[u8]) -> Result<Response<Bytes>, MockError> {
+/// Answers a GraphQL request over HTTP from the mock of an endpoint.
+pub fn respond(status: StatusCode, mock: &GraphQlMock, body: &[u8]) -> Result<Response<Bytes>, MockError> {
     let body = std::str::from_utf8(body).map_err(|_| MockError::InvalidGraphQLRequest)?;
-    let answer = process_graphql(body, mock)
-        .map_err(|_| MockError::InvalidGraphQLRequest)?
-        .ok_or(MockError::NotFound)?;
+    let answer = process_graphql(body, mock)?.ok_or(MockError::NotFound)?;
 
     Ok(json_response(status, answer))
 }
@@ -55,9 +68,14 @@ pub fn respond(status: StatusCode, mock: &Value, body: &[u8]) -> Result<Response
 /// them, fragments expanded and aliases used as keys. It is written straight from the mock
 /// document: nothing of it is copied first.
 ///
+/// A mock with dynamic variables keeps the `data` of each operation as text. The one that
+/// answers has its `{{name}}` placeholders filled from the variables and the arguments of
+/// the request and is parsed, and the selection is then applied to the result.
+///
 /// Returns `Ok(None)` when the document has no mock for the operation, and an error when
-/// the body is not a query or mutation, or does not say which of several operations to run.
-pub fn process_graphql(body: &str, mock: &Value) -> Result<Option<Vec<u8>>, InvalidGraphQLRequest> {
+/// the body is not a query or mutation, does not say which of several operations to run,
+/// or fills a template with something that does not leave it as JSON.
+pub fn process_graphql(body: &str, mock: &GraphQlMock) -> Result<Option<Vec<u8>>, MockError> {
     let request: GraphQLRequest = serde_json::from_str(body).map_err(|_| InvalidGraphQLRequest)?;
     let document = parse_query::<&str>(&request.query).map_err(|_| InvalidGraphQLRequest)?;
     let operation = select_operation(&document.definitions, request.operation_name.as_deref())?;
@@ -65,16 +83,61 @@ pub fn process_graphql(body: &str, mock: &Value) -> Result<Option<Vec<u8>>, Inva
         OperationDefinition::Query(query) => ("query", query.name, &query.selection_set),
         OperationDefinition::Mutation(mutation) => ("mutation", mutation.name, &mutation.selection_set),
         OperationDefinition::SelectionSet(selection_set) => ("query", None, selection_set),
-        OperationDefinition::Subscription(_) => return Err(InvalidGraphQLRequest),
+        OperationDefinition::Subscription(_) => return Err(InvalidGraphQLRequest.into()),
     };
     let fragments = Fragments::of(&document.definitions);
 
-    let Some(answer) = find_mock(mock.get(section), name, selection_set, fragments) else {
+    // Both kinds of mock end in the same `data` to select from, so that the answer is
+    // written in one place. `filled` holds what a template was parsed into until then.
+    let filled: Option<Value>;
+    let found = match mock {
+        GraphQlMock::Static(mock) => mock
+            .get(section)
+            .and_then(|section| find_mock(|name| section.get(name), name, selection_set, fragments))
+            .map(|(found_by, operation_mock)| (found_by, operation_mock.get("data"))),
+        GraphQlMock::Templated(templates) => {
+            let found = templates
+                .section(section)
+                .and_then(|section| find_mock(|name| section.get(name), name, selection_set, fragments));
+
+            match found {
+                Some((found_by, template)) => {
+                    filled = filled_data(template.as_deref(), request.variables, selection_set, fragments)?;
+
+                    Some((found_by, filled.as_ref()))
+                }
+                None => None,
+            }
+        }
+    };
+
+    let Some((found_by, data)) = found else {
         return Ok(None);
     };
 
     // Serializing cannot fail: the keys are strings and every value comes from a `Value`.
-    Ok(Some(serde_json::to_vec(&answer).unwrap_or_default()))
+    Ok(Some(serde_json::to_vec(&answer(found_by, data, selection_set, fragments)).unwrap_or_default()))
+}
+
+/// The `data` of a template once its placeholders are filled from the request, parsed.
+///
+/// It is a function of its own so that answering a mock without dynamic variables, which
+/// needs none of this, stays as small as it was.
+#[inline(never)]
+fn filled_data<'query>(
+    template: Option<&str>,
+    variables: Option<&RawValue>,
+    selection_set: &SelectionSet<'query, &'query str>,
+    fragments: Fragments<'_, 'query>,
+) -> Result<Option<Value>, MockError> {
+    let Some(template) = template else {
+        return Ok(None);
+    };
+    let variables = operation_variables(variables, selection_set, fragments);
+
+    serde_json::from_str(&replace_variables(template, &variables))
+        .map(Some)
+        .map_err(|_| MockError::InvalidMockTemplate)
 }
 
 /// The operation of a document that a request asks for: the one called `operation_name`,
@@ -114,30 +177,179 @@ fn name_of<'query>(operation: &OperationDefinition<'query, &'query str>) -> Opti
     }
 }
 
+/// What a mock was found by, which decides the shape of the answer.
+enum FoundBy<'document, 'query> {
+
+    OperationName,
+    RootField(&'document Field<'query, &'query str>),
+}
+
 /// Finds the mock of an operation in its section of the mock document: by the operation
 /// name when the section has it, otherwise by the first root field of the operation. Only
 /// that first root field is looked up, so the other root fields are not answered.
-fn find_mock<'answer, 'query>(
-    section: Option<&'answer Value>,
+///
+/// `mock_of` is the section, asked for the mock it keeps under a name.
+fn find_mock<'document, 'query, Mock>(
+    mock_of: impl Fn(&str) -> Option<Mock>,
     name: Option<&str>,
-    selection_set: &'answer SelectionSet<'query, &'query str>,
-    fragments: Fragments<'answer, 'query>,
-) -> Option<Answer<'answer, 'query>> {
-    let section = section?;
-
-    if let Some(operation_mock) = name.and_then(|name| section.get(name)) {
-        let data = match operation_mock.get("data") {
-            Some(value @ Value::Object(_)) => Some(Selected { value, selection_set, fragments }),
-            _ => None,
-        };
-
-        return Some(Answer::Operation(data));
+    selection_set: &'document SelectionSet<'query, &'query str>,
+    fragments: Fragments<'document, 'query>,
+) -> Option<(FoundBy<'document, 'query>, Mock)> {
+    if let Some(operation_mock) = name.and_then(&mock_of) {
+        return Some((FoundBy::OperationName, operation_mock));
     }
 
     let field = first_field(fragments, selection_set)?;
-    let field_mock = section.get(field.name)?;
 
-    Some(Answer::RootField(RootField { field, data: field_mock.get("data"), fragments }))
+    Some((FoundBy::RootField(field), mock_of(field.name)?))
+}
+
+/// The answer a mock gives with its `data`, when it has one.
+fn answer<'answer, 'query>(
+    found_by: FoundBy<'answer, 'query>,
+    data: Option<&'answer Value>,
+    selection_set: &'answer SelectionSet<'query, &'query str>,
+    fragments: Fragments<'answer, 'query>,
+) -> Answer<'answer, 'query> {
+    match found_by {
+        FoundBy::OperationName => Answer::Operation(match data {
+            Some(value @ Value::Object(_)) => Some(Selected { value, selection_set, fragments }),
+            _ => None,
+        }),
+        FoundBy::RootField(field) => Answer::RootField(RootField { field, data, fragments }),
+    }
+}
+
+/// The variables a request sent, by name, each as the JSON text it was written as.
+type SentVariables<'request> = HashMap<Text<'request>, &'request RawValue>;
+
+/// Gathers the values the template of an operation can refer to: the top-level fields of
+/// the `variables` of the request, then the arguments of the root fields, which win when a
+/// name is in both. The fields of an input object given as an argument are read as if each
+/// were an argument.
+fn operation_variables<'document, 'query: 'document>(
+    variables: Option<&'document RawValue>,
+    selection_set: &'document SelectionSet<'query, &'query str>,
+    fragments: Fragments<'document, 'query>,
+) -> Variables<'document> {
+    let sent = variables
+        .and_then(|variables| json_fields(variables.get().as_bytes()))
+        .unwrap_or_default();
+    let mut values: Variables<'document> = sent
+        .iter()
+        .map(|(name, value)| (name.0.clone(), field_text(value)))
+        .collect();
+
+    // The walk never stops early, so there is nothing to read from what it returns.
+    let _ = for_each_field::<Infallible>(fragments, selection_set, &mut |field| {
+        for (name, argument) in &field.arguments {
+            insert_argument(&mut values, &sent, name, argument);
+        }
+
+        ControlFlow::Continue(())
+    });
+
+    values
+}
+
+fn insert_argument<'document, 'query: 'document>(
+    values: &mut Variables<'document>,
+    sent: &SentVariables<'document>,
+    name: &'query str,
+    argument: &'document Argument<'query, &'query str>,
+) {
+    let Argument::Object(fields) = argument else {
+        if let Some(text) = argument_text(sent, argument) {
+            values.insert(Cow::Borrowed(name), text);
+        }
+
+        return;
+    };
+
+    for (field, value) in fields {
+        if let Some(text) = argument_text(sent, value) {
+            values.insert(Cow::Borrowed(*field), text);
+        }
+    }
+}
+
+/// The text an argument fills a placeholder with: a string as it is, a list or an object
+/// as JSON, anything else as it is written. An argument that names a variable has the
+/// value of the variable, and none when the request did not send it.
+fn argument_text<'document, 'query: 'document>(
+    sent: &SentVariables<'document>,
+    argument: &'document Argument<'query, &'query str>,
+) -> Option<Cow<'document, str>> {
+    let text = match argument {
+        Argument::Variable(variable) => field_text(sent.get(*variable)?),
+        Argument::Int(number) => Cow::Owned(number.as_i64()?.to_string()),
+        Argument::Float(number) => Cow::Owned(number.to_string()),
+        Argument::Boolean(true) => Cow::Borrowed("true"),
+        Argument::Boolean(false) => Cow::Borrowed("false"),
+        Argument::Null => Cow::Borrowed("null"),
+        Argument::Enum(name) => Cow::Borrowed(*name),
+        Argument::String(text) => Cow::Borrowed(text.as_str()),
+        Argument::List(_) | Argument::Object(_) => {
+            let mut json = String::new();
+            push_json(&mut json, sent, argument);
+
+            Cow::Owned(json)
+        }
+    };
+
+    Some(text)
+}
+
+/// Writes an argument as JSON. A variable the request did not send is written as `null`,
+/// and an enum value as a string.
+fn push_json<'query>(json: &mut String, sent: &SentVariables<'_>, argument: &Argument<'query, &'query str>) {
+    match argument {
+        Argument::Variable(variable) => json.push_str(sent.get(*variable).map_or("null", |value| value.get())),
+        Argument::Int(number) => push_display(json, number.as_i64().unwrap_or_default()),
+        Argument::Float(number) if number.is_finite() => push_display(json, number),
+        Argument::Float(_) | Argument::Null => json.push_str("null"),
+        Argument::Boolean(flag) => push_display(json, flag),
+        Argument::Enum(name) => push_json_string(json, name),
+        Argument::String(text) => push_json_string(json, text),
+        Argument::List(items) => {
+            json.push('[');
+
+            for (index, item) in items.iter().enumerate() {
+                push_separator(json, index);
+                push_json(json, sent, item);
+            }
+
+            json.push(']');
+        }
+        Argument::Object(fields) => {
+            json.push('{');
+
+            for (index, (name, value)) in fields.iter().enumerate() {
+                push_separator(json, index);
+                push_json_string(json, name);
+                json.push(':');
+                push_json(json, sent, value);
+            }
+
+            json.push('}');
+        }
+    }
+}
+
+fn push_separator(json: &mut String, index: usize) {
+    if index > 0 {
+        json.push(',');
+    }
+}
+
+fn push_display(json: &mut String, value: impl fmt::Display) {
+    // Writing to a `String` cannot fail.
+    let _ = write!(json, "{value}");
+}
+
+fn push_json_string(json: &mut String, text: &str) {
+    // Serializing text cannot fail.
+    json.push_str(&serde_json::to_string(text).unwrap_or_default());
 }
 
 /// The body of an answer: `{ "data": ... }`.
@@ -430,7 +642,7 @@ mod tests {
 
     fn answer(query: &str, mock: &Value) -> String {
         let request = json!({ "query": query }).to_string();
-        let answer = process_graphql(&request, mock)
+        let answer = process_graphql(&request, &GraphQlMock::Static(mock.clone()))
             .expect("the request is a query or a mutation")
             .expect("the operation is mocked");
 
