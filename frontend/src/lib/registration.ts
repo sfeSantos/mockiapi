@@ -142,7 +142,7 @@ export function toFormData(
     form.append('group', draft.group.trim());
     form.append('methods', methodsOf(kind, draft).join(','));
     form.append('isGraphQL', String(kind === 'GraphQL'));
-    form.append('with_dynamic_vars', String(kind === 'REST' && draft.dynamicVars));
+    form.append('with_dynamic_vars', String(kind !== 'gRPC' && draft.dynamicVars));
 
     appendOptional(form, 'status_code', draft.statusCode);
     appendOptional(form, 'delay', draft.delay);
@@ -178,8 +178,11 @@ function responseOf(kind: EndpointKind, draft: RegistrationDraft, storedText: st
         return null;
     }
 
-    // A REST response may be a template that only becomes JSON once its placeholders are filled.
-    if (kind !== 'REST' && !isJson(text)) {
+    // A REST response is sent as it is, and a GraphQL mock with dynamic variables is a template:
+    // either may only become JSON once its placeholders are filled. The server checks the template.
+    const mayBeTemplate = kind === 'REST' || (kind === 'GraphQL' && draft.dynamicVars);
+
+    if (!mayBeTemplate && !isJson(text)) {
         throw new InvalidDraft('The response must be valid JSON');
     }
 

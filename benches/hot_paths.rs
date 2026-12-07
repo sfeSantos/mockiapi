@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use warp::http::{Method, StatusCode};
 use mockiapi::handlers::{graphql, rest};
 use mockiapi::middlewares::authentication::Credentials;
-use mockiapi::models::{AuthData, Endpoint, MockBody};
+use mockiapi::models::{AuthData, Endpoint, GraphQlMock, MockBody, OperationTemplates};
 use mockiapi::routing::EndpointStore;
 
 const TEMPLATE: &str = r#"{
@@ -96,7 +96,7 @@ fn dynamic_variables(criterion: &mut Criterion) {
     });
 }
 
-fn graphql_mock() -> Value {
+fn graphql_mock() -> GraphQlMock {
     let users: Vec<Value> = (0..25)
         .map(|index| json!({
             "id": index.to_string(),
@@ -108,7 +108,7 @@ fn graphql_mock() -> Value {
         }))
         .collect();
 
-    json!({ "query": { "getUsers": { "data": { "users": users, "total": 25 } } } })
+    GraphQlMock::Static(json!({ "query": { "getUsers": { "data": { "users": users, "total": 25 } } } }))
 }
 
 fn graphql_selection(criterion: &mut Criterion) {
@@ -119,6 +119,51 @@ fn graphql_selection(criterion: &mut Criterion) {
     .expect("the request is plain data");
 
     criterion.bench_function("graphql/selection", |bencher| {
+        bencher.iter(|| graphql::respond(StatusCode::OK, &mock, black_box(&request)))
+    });
+}
+
+/// The selection of `graphql/selection`, asked for through fragments and aliases.
+fn graphql_fragments(criterion: &mut Criterion) {
+    let mock = graphql_mock();
+    let request = serde_json::to_vec(&json!({
+        "query": "query getUsers { total users { ...UserFields } } \
+            fragment UserFields on User { id name home: address { ...Place } ... on User { orders { id total } } } \
+            fragment Place on Address { city zip }",
+    }))
+    .expect("the request is plain data");
+
+    criterion.bench_function("graphql/fragments", |bencher| {
+        bencher.iter(|| graphql::respond(StatusCode::OK, &mock, black_box(&request)))
+    });
+}
+
+/// A mutation that answers with what it was sent: one value from the variables, one from
+/// an inline argument and the rest from an input object.
+fn graphql_dynamic_variables(criterion: &mut Criterion) {
+    let document = br#"{ "mutation": { "createUser": { "data": {
+        "success": true,
+        "requestId": "{{requestId}}",
+        "user": {
+            "id": {{id}},
+            "name": "{{name}}",
+            "email": "{{email}}",
+            "role": "{{role}}",
+            "address": { "city": "Anytown", "zip": "12345" },
+            "createdAt": "{{timestamp}}"
+        }
+    } } } }"#;
+    let templates = OperationTemplates::parse(document).expect("the document is a template");
+    let mock = GraphQlMock::Templated(Box::new(templates));
+    let request = serde_json::to_vec(&json!({
+        "query": "mutation createUser($name: String!, $requestId: ID) { \
+            createUser(id: 7, name: $name, input: { email: \"john@example.com\", role: ADMIN }) { \
+                success requestId user { id name email role createdAt } } }",
+        "variables": { "name": "John Doe", "requestId": "r-1", "unused": { "left": "out" } },
+    }))
+    .expect("the request is plain data");
+
+    criterion.bench_function("graphql/dynamic_variables", |bencher| {
         bencher.iter(|| graphql::respond(StatusCode::OK, &mock, black_box(&request)))
     });
 }
@@ -135,5 +180,13 @@ fn basic_auth(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, find, dynamic_variables, graphql_selection, basic_auth);
+criterion_group!(
+    benches,
+    find,
+    dynamic_variables,
+    graphql_selection,
+    graphql_fragments,
+    graphql_dynamic_variables,
+    basic_auth,
+);
 criterion_main!(benches);

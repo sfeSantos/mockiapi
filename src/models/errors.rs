@@ -18,6 +18,8 @@ pub enum MockError {
     UnreadableBody,
     InvalidGraphQLRequest,
     InvalidGrpcRequest,
+    /// A GraphQL mock with dynamic variables did not come out as JSON for this request.
+    InvalidMockTemplate,
 }
 
 impl MockError {
@@ -31,6 +33,7 @@ impl MockError {
             MockError::UnreadableBody | MockError::InvalidGraphQLRequest | MockError::InvalidGrpcRequest => {
                 StatusCode::BAD_REQUEST
             }
+            MockError::InvalidMockTemplate => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -44,6 +47,7 @@ impl MockError {
             MockError::UnreadableBody => "Request body could not be read\n",
             MockError::InvalidGraphQLRequest => "Invalid GraphQL request\n",
             MockError::InvalidGrpcRequest => "Invalid gRPC request\n",
+            MockError::InvalidMockTemplate => "The mock is not valid JSON once its placeholders are filled\n",
         }
     }
 

@@ -50,9 +50,9 @@ jobs:
             architecture: x86-64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
       # The dashboard is embedded in the binary, so it has to exist before cargo runs.
@@ -93,7 +93,7 @@ jobs:
         run: cargo publish --dry-run --allow-dirty
       # The release attaches this very file, so what is published is what was tested.
       - name: Keep the binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
@@ -107,7 +107,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compare the tag with Cargo.toml
         run: |
           version=$(grep -m 1 '^version' Cargo.toml | cut -d '"' -f 2)
@@ -148,7 +148,7 @@ jobs:
       contents: write
     steps:
       # One directory per artifact, named after the asset, holding the binary.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Upload the binaries
@@ -172,9 +172,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
       # The crate carries frontend/dist, so it has to be built before packaging.
