@@ -171,8 +171,136 @@ fn test_nested_fields_inside_a_list() {
 }
 
 #[test]
-fn test_anonymous_query_is_rejected() {
+fn test_anonymous_query_with_no_mock_for_its_root_field_is_not_found() {
     let request = r#"{ "query": "{ id name }" }"#;
+    let result = process_graphql(request, &mock_json_data()).unwrap();
+    assert!(result.is_none());
+}
+
+#[test]
+fn test_alias_is_the_key_in_the_answer() {
+    let request = r#"{ "query": "query getUser { identifier: id }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "identifier": "123" } }));
+}
+
+#[test]
+fn test_named_fragment() {
+    let request = r#"{ "query": "query getUser { ...UserFields } fragment UserFields on User { id name }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "id": "123", "name": "John Doe" } }));
+}
+
+#[test]
+fn test_inline_fragment() {
+    let request = r#"{ "query": "query getUser { ... on User { id } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "id": "123" } }));
+}
+
+#[test]
+fn test_fragment_that_names_another_fragment() {
+    let request = r#"{ "query": "query getUser { ...UserFields } fragment UserFields on User { id address { ...Place } } fragment Place on Address { city zip }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(
+        json,
+        serde_json::json!({ "data": { "id": "123", "address": { "city": "Anytown", "zip": "12345" } } })
+    );
+}
+
+#[test]
+fn test_fragment_that_refers_to_itself_returns() {
+    let request = r#"{ "query": "query getUser { ...UserFields } fragment UserFields on User { id ...UserFields }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "id": "123" } }));
+}
+
+#[test]
+fn test_key_in_a_fragment_and_in_a_direct_field_keeps_the_last() {
+    let request = r#"{ "query": "query getUser { ...Place address { zip } } fragment Place on User { address { city } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "address": { "zip": "12345" } } }));
+}
+
+#[test]
+fn test_operation_name_picks_the_operation() {
+    let request = r#"{
+        "query": "query getUser { id } mutation deleteUser { success id }",
+        "operationName": "deleteUser"
+    }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "success": true, "id": "123" } }));
+}
+
+#[test]
+fn test_two_operations_with_no_operation_name_are_rejected() {
+    let request = r#"{ "query": "query getUser { id } mutation deleteUser { success id }" }"#;
+    let result = process_graphql(request, &mock_json_data());
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_unknown_operation_name_is_rejected() {
+    let request = r#"{ "query": "query getUser { id }", "operationName": "getUsers" }"#;
+    let result = process_graphql(request, &mock_json_data());
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_null_operation_name_answers_the_only_operation() {
+    let request = r#"{ "query": "query getUser { id }", "operationName": null }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "id": "123" } }));
+}
+
+#[test]
+fn test_anonymous_mutation_is_answered_under_its_root_field() {
+    let request = r#"{ "query": "mutation { createUser { success user { id } } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(
+        json,
+        serde_json::json!({ "data": { "createUser": { "success": true, "user": { "id": "789" } } } })
+    );
+}
+
+#[test]
+fn test_shorthand_query_is_answered_under_its_root_field() {
+    let request = r#"{ "query": "{ getUser { id } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "getUser": { "id": "123" } } }));
+}
+
+#[test]
+fn test_root_field_alias_is_the_key_in_the_answer() {
+    let request = r#"{ "query": "{ people: getUsers { name } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(
+        json,
+        serde_json::json!({ "data": { "people": [{ "name": "John Doe" }, { "name": "Jane Smith" }] } })
+    );
+}
+
+#[test]
+fn test_named_operation_not_in_the_file_falls_back_to_its_root_field() {
+    let request = r#"{ "query": "query UserProfile { getUser { name } }" }"#;
+    let json = answered(request, &mock_json_data());
+    assert_eq!(json, serde_json::json!({ "data": { "getUser": { "name": "John Doe" } } }));
+}
+
+#[test]
+fn test_operation_name_in_the_file_wins_over_the_root_field() {
+    let mock = parse(r#"{ "query": {
+        "getUser": { "data": { "id": "123", "getUsers": "by operation name" } },
+        "getUsers": { "data": "by root field" }
+    } }"#);
+    let request = r#"{ "query": "query getUser { getUsers }" }"#;
+    let json = answered(request, &mock);
+    assert_eq!(json, serde_json::json!({ "data": { "getUsers": "by operation name" } }));
+}
+
+#[test]
+fn test_subscription_is_rejected() {
+    let request = r#"{ "query": "subscription getUser { id }" }"#;
     let result = process_graphql(request, &mock_json_data());
     assert!(result.is_err());
 }

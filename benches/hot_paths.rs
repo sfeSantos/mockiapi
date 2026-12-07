@@ -123,6 +123,21 @@ fn graphql_selection(criterion: &mut Criterion) {
     });
 }
 
+/// The selection of `graphql/selection`, asked for through fragments and aliases.
+fn graphql_fragments(criterion: &mut Criterion) {
+    let mock = graphql_mock();
+    let request = serde_json::to_vec(&json!({
+        "query": "query getUsers { total users { ...UserFields } } \
+            fragment UserFields on User { id name home: address { ...Place } ... on User { orders { id total } } } \
+            fragment Place on Address { city zip }",
+    }))
+    .expect("the request is plain data");
+
+    criterion.bench_function("graphql/fragments", |bencher| {
+        bencher.iter(|| graphql::respond(StatusCode::OK, &mock, black_box(&request)))
+    });
+}
+
 fn basic_auth(criterion: &mut Criterion) {
     let credentials = Credentials::from(&AuthData {
         username: Some("user".to_string()),
@@ -135,5 +150,5 @@ fn basic_auth(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, find, dynamic_variables, graphql_selection, basic_auth);
+criterion_group!(benches, find, dynamic_variables, graphql_selection, graphql_fragments, basic_auth);
 criterion_main!(benches);
