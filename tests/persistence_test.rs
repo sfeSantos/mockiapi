@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use warp::http::StatusCode;
 use warp::test::request;
 use warp::{Filter, Rejection, Reply};
+use mockiapi::config::DEFAULT_BODY_LIMIT;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::models::Endpoints;
@@ -54,7 +55,7 @@ impl Server {
 
     fn routes(&self) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static {
         admin_routes(self.endpoints.clone(), Arc::clone(&self.registry))
-            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry)))
+            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT))
     }
 
     async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, String) {

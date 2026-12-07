@@ -11,6 +11,9 @@ use mockiapi::models::grpc::GrpcMockResponse;
 use mockiapi::models::{AuthData, Endpoint, Endpoints, MockBody, RateLimit};
 use mockiapi::routes::mock_routes;
 
+/// Small enough for a test to go over it, and above every body the other tests send.
+const BODY_LIMIT: u64 = 4096;
+
 const BASIC_USER_PASS: &str = "Basic dXNlcjpwYXNz"; // user:pass
 
 fn endpoint(body: MockBody, method: &str) -> Endpoint {
@@ -64,7 +67,7 @@ fn routes_with_registry(
         endpoints.insert(path.to_string(), endpoint, None);
     }
 
-    mock_routes(endpoints, registry)
+    mock_routes(endpoints, registry, BODY_LIMIT)
 }
 
 fn routes(
@@ -509,4 +512,84 @@ async fn test_rate_limit_counts_only_the_requests_of_its_own_registration() {
     assert_eq!(first_post.status(), StatusCode::CREATED);
     assert_eq!(second_post.status(), StatusCode::CREATED);
     assert_eq!(second_get.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn test_body_over_the_limit_is_refused() {
+    let filter = routes(vec![("/upload", rest_post_endpoint("uploads/file.json"))]);
+    let oversized = vec![b'a'; BODY_LIMIT as usize + 1];
+
+    let declared = request()
+        .method("POST")
+        .path("/upload")
+        .header("content-length", oversized.len())
+        .body(&oversized)
+        .reply(&filter)
+        .await;
+    // No declared length, as with a chunked body: the size is only known while reading.
+    let undeclared = request().method("POST").path("/upload").body(&oversized).reply(&filter).await;
+
+    for res in [declared, undeclared] {
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(res.body(), "Request body too large\n");
+    }
+}
+
+#[tokio::test]
+async fn test_body_over_the_limit_is_refused_on_a_path_nobody_registered() {
+    let filter = routes(vec![]);
+    let oversized = vec![b'a'; BODY_LIMIT as usize + 1];
+
+    let res = request().method("POST").path("/nonexistent").body(&oversized).reply(&filter).await;
+
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn test_body_exactly_at_the_limit_returns_the_mock() {
+    let filter = routes(vec![("/upload", rest_post_endpoint("uploads/file.json"))]);
+    let largest = vec![b'a'; BODY_LIMIT as usize];
+
+    let res = request()
+        .method("POST")
+        .path("/upload")
+        .header("content-length", largest.len())
+        .body(&largest)
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res.body())["first_name"], "John");
+}
+
+#[tokio::test]
+async fn test_request_without_a_body_is_not_affected_by_the_limit() {
+    let filter = routes(vec![("/public", rest_endpoint("uploads/file.json"))]);
+
+    let res = request().method("GET").path("/public").reply(&filter).await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res.body())["first_name"], "John");
+}
+
+#[tokio::test]
+async fn test_json_body_under_the_limit_still_fills_the_placeholders() {
+    let mut dynamic = rest_post_endpoint("uploads/dynamic_vars.json");
+    dynamic.with_dynamic_vars = Some(true);
+    let filter = routes(vec![("/api/user", dynamic)]);
+    let sent = json!({ "id": "789", "name": "John", "user": "123", "item": "456" }).to_string();
+
+    let res = request()
+        .method("POST")
+        .path("/api/user")
+        .header("content-type", "application/json")
+        .header("content-length", sent.len())
+        .body(&sent)
+        .reply(&filter)
+        .await;
+    let body = json_body(res.body());
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body["id"], "789");
+    assert_eq!(body["name"], "John");
 }

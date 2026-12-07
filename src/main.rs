@@ -14,8 +14,10 @@ use mockiapi::routes::{admin_routes, dashboard_routes, mock_routes};
 
 #[tokio::main]
 async fn main() {
-    let (port, mocks_file, data_dir, persist) = match config::parse(std::env::args().skip(1), Environment::read()) {
-        Ok(Command::Serve { port, mocks, data_dir, persist }) => (port, mocks, data_dir, persist),
+    let (port, mocks_file, data_dir, persist, body_limit) = match config::parse(std::env::args().skip(1), Environment::read()) {
+        Ok(Command::Serve { port, mocks, data_dir, persist, body_limit }) => {
+            (port, mocks, data_dir, persist, body_limit)
+        }
         Ok(Command::Help) => {
             println!("{USAGE}");
             return;
@@ -44,7 +46,7 @@ async fn main() {
 
     let routes = admin_routes(endpoints.clone(), Arc::clone(&registry))
         .or(dashboard_routes())
-        .or(mock_routes(endpoints, registry))
+        .or(mock_routes(endpoints, registry, body_limit))
         .with(warp::cors().allow_any_origin())
         .with(access_log());
 

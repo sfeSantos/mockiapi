@@ -102,6 +102,17 @@ docker run -e PORT=8080 -p 8080:8080 edufsantos/mockiapi
 
 If the port is already in use, the server says so and stops. The rest of this tutorial uses 3001.
 
+### Limit the size of a request body
+
+A request to a mock may carry a body of up to 10 MB (10485760 bytes). A larger one gets `413 Request body too large`, and the server stops reading it at the limit instead of keeping it in memory. Pass `--body-limit` with a number of bytes, or set the `BODY_LIMIT` environment variable, to change it. The argument wins when both are given.
+
+```bash
+./mockiapi-linux-amd64 --body-limit 1048576
+BODY_LIMIT=1048576 ./mockiapi-linux-amd64
+```
+
+The value is a plain number of bytes, with no unit. The limit covers every mock endpoint, whether the body declares its length or is sent in chunks. Registering and importing through `/register` and `/import` have their own limit of 5 MB, which this option does not change.
+
 ### Check that it is running
 
 The server prints:
@@ -794,9 +805,11 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 |---|---|---|
 | 400 | `Invalid GraphQL request` | The GraphQL body is not a named query or mutation |
 | 400 | `Invalid gRPC request` | The gRPC body has no `service` or `rpc` |
+| 400 | `Request body could not be read` | The request body stopped arriving before its end |
 | 401 | `Unauthorized` | Missing or wrong `Authorization` header |
 | 404 | `Resource not found` | No endpoint matches the path |
 | 405 | `Method not allowed` | The path is registered, but no endpoint of it answers this method |
+| 413 | `Request body too large` | The request body is over the [body limit](#limit-the-size-of-a-request-body) |
 | 429 | `Rate limit exceeded` | The endpoint's budget for this method is used up |
 
 ### Logs
