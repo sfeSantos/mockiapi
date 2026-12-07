@@ -364,6 +364,60 @@ fn test_fields_of_an_input_object_are_read_as_arguments() {
 }
 
 #[test]
+fn test_fields_of_an_input_object_sent_in_a_variable_are_read_as_arguments() {
+    let request = request_with(
+        "mutation ($input: UserInput!) { createUser(input: $input) { name email } }",
+        json!({ "input": { "name": "Ana", "email": "ana@example.com" } }),
+    );
+    let json = answered(&request, &templated(USER_TEMPLATES));
+    assert_eq!(json, json!({ "data": { "createUser": { "name": "Ana", "email": "ana@example.com" } } }));
+}
+
+#[test]
+fn test_input_object_sent_in_a_variable_still_fills_the_name_of_its_argument() {
+    let templates = r#"{ "mutation": { "createUser": { "data": { "sent": {{input}}, "name": "{{name}}" } } } }"#;
+    let request = request_with(
+        "mutation ($user: UserInput!) { createUser(input: $user) { sent name } }",
+        json!({ "user": { "name": "Ana", "tags": ["a"] } }),
+    );
+    let json = answered(&request, &templated(templates));
+    assert_eq!(json, json!({ "data": { "createUser": { "sent": { "name": "Ana", "tags": ["a"] }, "name": "Ana" } } }));
+}
+
+#[test]
+fn test_field_of_an_input_object_sent_in_a_variable_wins_over_a_variable_of_the_same_name() {
+    let request = request_with(
+        "mutation ($input: UserInput!) { createUser(input: $input) { name email } }",
+        json!({ "name": "Bia", "email": "bia@example.com", "input": { "name": "Ana" } }),
+    );
+    let json = answered(&request, &templated(USER_TEMPLATES));
+    assert_eq!(json, json!({ "data": { "createUser": { "name": "Ana", "email": "bia@example.com" } } }));
+}
+
+#[test]
+fn test_only_the_top_level_of_an_input_object_sent_in_a_variable_is_read() {
+    let templates = r#"{ "mutation": { "createUser": { "data": { "address": {{address}}, "city": "{{city}}" } } } }"#;
+    let request = request_with(
+        "mutation ($input: UserInput!) { createUser(input: $input) { address city } }",
+        json!({ "input": { "address": { "city": "Anytown" } } }),
+    );
+    let json = answered(&request, &templated(templates));
+    assert_eq!(json, json!({ "data": { "createUser": { "address": { "city": "Anytown" }, "city": "{{city}}" } } }));
+}
+
+#[test]
+fn test_variable_that_does_not_hold_an_object_fills_only_the_name_of_its_argument() {
+    let templates = r#"{ "query": { "user": { "data": { "value": {{value}}, "name": "{{name}}" } } } }"#;
+
+    for value in [json!(7), json!([{ "name": "Ana" }]), json!(null)] {
+        let request = request_with("query ($sent: Json) { user(value: $sent) { value name } }", json!({ "sent": value }));
+        let json = answered(&request, &templated(templates));
+
+        assert_eq!(json, json!({ "data": { "user": { "value": value, "name": "{{name}}" } } }));
+    }
+}
+
+#[test]
 fn test_argument_wins_over_a_variable_of_the_same_name() {
     let request = request_with("{ user(id: 8, name: \"Bia\") { id name } }", json!({ "id": 7, "name": "Ana" }));
     let json = answered(&request, &templated(USER_TEMPLATES));
