@@ -245,7 +245,7 @@
             </div>
         </section>
 
-        <section class="step" aria-labelledby="step-response">
+        <section class="step step-response" aria-labelledby="step-response">
             <header>
                 <h2 id="step-response">Response</h2>
                 <p>What callers get back, as JSON.</p>

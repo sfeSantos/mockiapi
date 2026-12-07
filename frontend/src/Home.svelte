@@ -3,14 +3,15 @@
     import { deleteEndpoint, importMocks, listEndpoints, registerEndpoint } from './lib/api';
     import EndpointEditor from './lib/EndpointEditor.svelte';
     import EndpointNav from './lib/EndpointNav.svelte';
+    import Logo from './lib/Logo.svelte';
     import SummaryStrip from './lib/SummaryStrip.svelte';
+    import ThemePicker from './lib/ThemePicker.svelte';
     import TryIt from './lib/TryIt.svelte';
     import type { Endpoint, Notice, NoticeKind } from './lib/types';
 
     const NOTICE_LIFETIME_MS = 5000;
     /** More skipped requests than this are counted, not listed, so the notices stay readable. */
     const LISTED_WARNINGS = 3;
-    const currentYear = new Date().getFullYear();
     const origin = window.location.origin;
 
     let endpoints = $state<Endpoint[]>([]);
@@ -174,7 +175,8 @@
 <div class="workbench">
     <header class="top-bar">
         <div class="brand">
-            <span class="name">MockiAPI</span>
+            <Logo />
+            <span class="name">mockiapi</span>
             <span class="origin">
                 {origin}
                 <button class="copy" type="button" title="Copy the address of this server" onclick={copyOrigin}>
@@ -183,6 +185,7 @@
             </span>
         </div>
         <div class="top-actions">
+            <ThemePicker />
             <input
                 type="file"
                 accept=".json,.yaml,.yml,application/json"
@@ -208,25 +211,25 @@
         {/each}
     </div>
 
-    <SummaryStrip {endpoints} />
-
     <main>
         <EndpointNav {endpoints} {selectedId} {loading} onselect={(id) => (selectedId = id)} />
 
         <!-- Each endpoint gets a fresh editor and a fresh panel, so nothing leaks between them. -->
         {#key `${selected?.id ?? ''}#${revision}`}
-            <EndpointEditor
-                endpoint={selected}
-                {endpoints}
-                onsave={save}
-                ondelete={remove}
-                oninvalid={(reason) => notify('error', reason)}
-            />
-            <TryIt endpoint={selected} />
+            <div class="workspace">
+                <EndpointEditor
+                    endpoint={selected}
+                    {endpoints}
+                    onsave={save}
+                    ondelete={remove}
+                    oninvalid={(reason) => notify('error', reason)}
+                />
+                <TryIt endpoint={selected} />
+            </div>
         {/key}
     </main>
 
     <footer>
-        MockiAPI &copy; {currentYear} · REST, GraphQL and gRPC mocks
+        <SummaryStrip {endpoints} />
     </footer>
 </div>

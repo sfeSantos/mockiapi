@@ -467,7 +467,7 @@ The dashboard lists every endpoint on the left, with its methods and its path. A
 - The **Try it** panel calls the endpoint and shows what it answers. The path is editable, so you can fill in `{id}` segments and query parameters, and a POST or PUT request can carry a body. The same request is shown as a `curl` command.
 - **Delete** removes it.
 
-**New endpoint**, at the top, goes back to an empty form. The search box above the list filters it by path or group, and the open endpoint is kept in the address of the page, so a reload comes back to it.
+**New endpoint**, at the top, goes back to an empty form. **Theme**, next to it, switches the colours of the dashboard between green, blue, gray and black, and the browser remembers the choice. The search box above the list filters it by path or group, and the open endpoint is kept in the address of the page, so a reload comes back to it.
 
 A gRPC mock cannot be changed without a file: fill in the service and the method again and choose its response.
 
