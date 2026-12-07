@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 use rust_embed::{EmbeddedFile, RustEmbed};
 use warp::http::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY,
 };
 use warp::http::{Response, StatusCode};
-use warp::hyper::Body;
+use bytes::Bytes;
 use warp::path::Tail;
 use warp::{Filter, Rejection};
 
@@ -28,7 +29,7 @@ pub struct Dashboard;
 ///
 /// A path that is not part of the bundle is rejected, so the request moves on to the
 /// routes that come after this one.
-pub fn dashboard_routes() -> impl Filter<Extract = (Response<Body>,), Error = Rejection> + Clone {
+pub fn dashboard_routes() -> impl Filter<Extract = (Response<Bytes>,), Error = Rejection> + Clone {
     warp::get()
         .or(warp::head())
         .unify()
@@ -42,7 +43,7 @@ async fn serve_asset(
     tail: Tail,
     if_none_match: Option<String>,
     accept_encoding: Option<String>,
-) -> Result<Response<Body>, Rejection> {
+) -> Result<Response<Bytes>, Rejection> {
     let name = match tail.as_str() {
         "" => INDEX,
         name => name,
@@ -61,11 +62,14 @@ async fn serve_asset(
     };
 
     if if_none_match.is_some_and(|known| matches_etag(&known, &reply.etag)) {
-        return Ok(reply.with(StatusCode::NOT_MODIFIED, Body::empty()));
+        return Ok(reply.with(StatusCode::NOT_MODIFIED, Bytes::new()));
     }
 
     // Borrowed from the binary in a release build, so nothing is copied.
-    let body = Body::from(sent.data.clone());
+    let body = match &sent.data {
+        Cow::Borrowed(embedded) => Bytes::from_static(embedded),
+        Cow::Owned(read) => Bytes::copy_from_slice(read),
+    };
 
     Ok(reply.with(StatusCode::OK, body))
 }
@@ -78,7 +82,7 @@ struct Reply<'asset> {
 }
 
 impl Reply<'_> {
-    fn with(&self, status: StatusCode, body: Body) -> Response<Body> {
+    fn with(&self, status: StatusCode, body: Bytes) -> Response<Bytes> {
         let mut response = Response::builder()
             .status(status)
             .header(CONTENT_TYPE, self.content_type)

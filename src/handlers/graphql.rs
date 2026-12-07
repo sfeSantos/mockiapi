@@ -7,7 +7,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use warp::http::{Response, StatusCode};
-use warp::hyper::Body;
+use bytes::Bytes;
 use crate::models::MockError;
 use crate::utils::json_response;
 
@@ -30,7 +30,7 @@ struct GraphQLRequest<'a> {
 }
 
 /// Answers a GraphQL request over HTTP from the mock document of an endpoint.
-pub fn respond(status: StatusCode, mock: &Value, body: &[u8]) -> Result<Response<Body>, MockError> {
+pub fn respond(status: StatusCode, mock: &Value, body: &[u8]) -> Result<Response<Bytes>, MockError> {
     let body = std::str::from_utf8(body).map_err(|_| MockError::InvalidGraphQLRequest)?;
     let answer = process_graphql(body, mock)
         .map_err(|_| MockError::InvalidGraphQLRequest)?
