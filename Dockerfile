@@ -1,12 +1,13 @@
 # Build stage for frontend
-FROM node:18-alpine AS frontend-builder
+FROM node:24-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/ ./
-RUN npm install
+RUN npm ci
 RUN npm run build
 
 # Build stage for Rust backend
-FROM rust:latest AS backend-builder
+# On bookworm like the final stage, so the binary links against the glibc it will run on
+FROM rust:1.100-bookworm AS backend-builder
 WORKDIR /app
 COPY . .
 # The dashboard is compiled into the binary, so it has to be here before cargo runs

@@ -50,11 +50,11 @@ jobs:
             architecture: x86-64
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
       # The dashboard is embedded in the binary, so it has to exist before cargo runs.
       - name: Build the dashboard
         working-directory: frontend
@@ -107,7 +107,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Compare the tag with Cargo.toml
         run: |
           version=$(grep -m 1 '^version' Cargo.toml | cut -d '"' -f 2)
@@ -172,11 +172,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
       # The crate carries frontend/dist, so it has to be built before packaging.
       - name: Build the dashboard
         working-directory: frontend
