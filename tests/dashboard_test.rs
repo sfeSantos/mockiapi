@@ -6,6 +6,7 @@ use warp::http::header::{
 use warp::http::{Response, StatusCode};
 use warp::test::request;
 use warp::Filter;
+use mockiapi::config::DEFAULT_BODY_LIMIT;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::Endpoints;
 use mockiapi::routes::dashboard::Dashboard;
@@ -191,7 +192,7 @@ async fn test_only_reads_are_served() {
 #[tokio::test]
 async fn test_path_outside_the_bundle_reaches_the_mocks() {
     let routes = dashboard_routes()
-        .or(mock_routes(Endpoints::default(), Arc::new(GrpcRegistry::new())));
+        .or(mock_routes(Endpoints::default(), Arc::new(GrpcRegistry::new()), DEFAULT_BODY_LIMIT));
 
     let response = request()
         .path("/api/users")

@@ -1,13 +1,16 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use warp::http::header::AUTHORIZATION;
+use bytes::Bytes;
+use warp::http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use warp::{Filter, Rejection, Reply};
 use crate::middlewares::grpc_registry::GrpcRegistry;
-use crate::models::Endpoints;
+use crate::models::{Endpoints, MockError};
+use crate::routes::body::read_limited;
 use crate::routes::dynamic_response::serve_dynamic_response;
 use crate::routes::endpoints::{delete_endpoint, endpoint_content, list_endpoint, register_endpoint};
 use crate::routes::import::import_mocks;
 
+mod body;
 pub mod endpoints;
 pub mod import;
 pub mod dashboard;
@@ -54,10 +57,11 @@ pub fn admin_routes(
 /// Catch-all filter that answers every registered mock endpoint.
 ///
 /// It always produces a response, including for a path nobody registered, so it has to
-/// be the last route.
+/// be the last route. A request body over `body_limit` bytes is answered with `413`.
 pub fn mock_routes(
     endpoints: Endpoints,
     grpc_registry: Arc<GrpcRegistry>,
+    body_limit: u64,
 ) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
     let raw_query = warp::query::raw()
         .or(warp::any().map(String::new))
@@ -67,10 +71,21 @@ pub fn mock_routes(
         .and(warp::path::full())
         .and(raw_query)
         .and(warp::header::optional::<String>(AUTHORIZATION.as_str()))
-        .and(warp::body::bytes())
+        .and(limited_body(body_limit))
         .and(with(endpoints))
         .and(with(grpc_registry))
         .then(serve_dynamic_response)
+}
+
+/// Extracts the request body, or the reason it was not taken. It never rejects for the
+/// size, so the catch-all keeps answering by itself.
+///
+/// `warp::body::content_length_limit` is not used: it refuses a request with no
+/// `Content-Length`, which is every GET without a body.
+fn limited_body(limit: u64) -> impl Filter<Extract = (Result<Bytes, MockError>,), Error = Rejection> + Clone {
+    warp::header::optional::<u64>(CONTENT_LENGTH.as_str())
+        .and(warp::body::stream())
+        .then(move |declared, stream| read_limited(stream, declared, limit))
 }
 
 /// Hands a clone of shared state to a handler.

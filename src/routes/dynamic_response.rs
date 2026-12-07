@@ -14,13 +14,28 @@ pub async fn serve_dynamic_response(
     path: FullPath,
     query: String,
     auth_header: Option<String>,
-    body: Bytes,
+    body: Result<Bytes, MockError>,
     endpoints: Endpoints,
     grpc_registry: Arc<GrpcRegistry>,
 ) -> Response<Bytes> {
-    respond(method, path.as_str(), &query, auth_header.as_deref(), &body, &endpoints, &grpc_registry)
+    answer(method, path.as_str(), &query, auth_header.as_deref(), body, &endpoints, &grpc_registry)
         .await
         .unwrap_or_else(MockError::into_response)
+}
+
+/// Refuses a body that could not be taken, before anything else is looked at.
+async fn answer(
+    method: Method,
+    path: &str,
+    query: &str,
+    auth_header: Option<&str>,
+    body: Result<Bytes, MockError>,
+    endpoints: &Endpoints,
+    grpc_registry: &GrpcRegistry,
+) -> Result<Response<Bytes>, MockError> {
+    let body = body?;
+
+    respond(method, path, query, auth_header, &body, endpoints, grpc_registry).await
 }
 
 async fn respond(

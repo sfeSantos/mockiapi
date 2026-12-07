@@ -6,6 +6,12 @@ pub const DEFAULT_PORT: u16 = 3001;
 /// Name of the environment variable that sets the port when `--port` is not given.
 pub const PORT_VARIABLE: &str = "PORT";
 
+/// The largest body a mock request may carry, in bytes, when nothing says otherwise.
+pub const DEFAULT_BODY_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// Name of the environment variable that sets that limit when `--body-limit` is not given.
+pub const BODY_LIMIT_VARIABLE: &str = "BODY_LIMIT";
+
 /// Name of the environment variable that names the mocks file when `--mocks` is not given.
 pub const MOCKS_VARIABLE: &str = "MOCKS";
 
@@ -20,17 +26,24 @@ pub const DATA_DIR_VARIABLE: &str = "DATA_DIR";
 pub const NO_PERSIST_VARIABLE: &str = "NO_PERSIST";
 
 pub const USAGE: &str = "\
-Usage: mockiapi [--port <PORT>] [--mocks <FILE>] [--data-dir <DIR>] [--no-persist]
+Usage: mockiapi [--port <PORT>] [--body-limit <BYTES>] [--mocks <FILE>] [--data-dir <DIR>]
+                [--no-persist]
 
 Options:
-  -p, --port <PORT>     Port to listen on. Defaults to the PORT environment variable, then 3001.
-  -m, --mocks <FILE>    Endpoints to register at startup: a mockiapi file in JSON or YAML, or a
-                        Postman collection. Defaults to the MOCKS environment variable.
-      --data-dir <DIR>  Directory the endpoints and their responses are kept in. Defaults to the
-                        DATA_DIR environment variable, then uploads in the working directory.
-      --no-persist      Start empty and keep endpoints in memory only. The endpoints saved by
-                        an earlier run are neither loaded nor changed. Also set by NO_PERSIST=true.
-  -h, --help            Print this help.";
+  -p, --port <PORT>         Port to listen on. Defaults to the PORT environment variable, then
+                            3001.
+      --body-limit <BYTES>  Largest body a mock request may carry, in bytes. A larger one gets
+                            413. Defaults to the BODY_LIMIT environment variable, then
+                            10485760 (10 MB).
+  -m, --mocks <FILE>        Endpoints to register at startup: a mockiapi file in JSON or YAML,
+                            or a Postman collection. Defaults to the MOCKS environment variable.
+      --data-dir <DIR>      Directory the endpoints and their responses are kept in. Defaults to
+                            the DATA_DIR environment variable, then uploads in the working
+                            directory.
+      --no-persist          Start empty and keep endpoints in memory only. The endpoints saved
+                            by an earlier run are neither loaded nor changed. Also set by
+                            NO_PERSIST=true.
+  -h, --help                Print this help.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +56,8 @@ pub enum Command {
         data_dir: PathBuf,
         /// Whether endpoints are restored at startup and saved when they change.
         persist: bool,
+        /// The largest body a mock request may carry, in bytes.
+        body_limit: u64,
     },
     Help,
 }
@@ -51,6 +66,7 @@ pub enum Command {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Environment {
     pub port: Option<String>,
+    pub body_limit: Option<String>,
     pub mocks: Option<String>,
     pub data_dir: Option<String>,
     pub no_persist: Option<String>,
@@ -60,6 +76,7 @@ impl Environment {
     pub fn read() -> Self {
         Self {
             port: std::env::var(PORT_VARIABLE).ok(),
+            body_limit: std::env::var(BODY_LIMIT_VARIABLE).ok(),
             mocks: std::env::var(MOCKS_VARIABLE).ok(),
             data_dir: std::env::var(DATA_DIR_VARIABLE).ok(),
             no_persist: std::env::var(NO_PERSIST_VARIABLE).ok(),
@@ -74,6 +91,10 @@ pub enum ConfigError {
     InvalidPort(String),
     /// `--port` came last, with nothing after it.
     MissingPortValue,
+    /// The value given for the body limit is not a whole number of bytes.
+    InvalidBodyLimit(String),
+    /// `--body-limit` came last, with nothing after it.
+    MissingBodyLimitValue,
     /// `--mocks` came last, with nothing after it.
     MissingMocksValue,
     /// `--data-dir` came last, with nothing after it.
@@ -90,6 +111,12 @@ impl fmt::Display for ConfigError {
                 write!(formatter, "'{value}' is not a port: use a number between 1 and 65535")
             }
             ConfigError::MissingPortValue => write!(formatter, "--port needs a value, for example --port 8080"),
+            ConfigError::InvalidBodyLimit(value) => {
+                write!(formatter, "'{value}' is not a body limit: use a whole number of bytes, for example 1048576")
+            }
+            ConfigError::MissingBodyLimitValue => {
+                write!(formatter, "--body-limit needs a number of bytes, for example --body-limit 1048576")
+            }
             ConfigError::MissingMocksValue => {
                 write!(formatter, "--mocks needs a file, for example --mocks mocks.yaml")
             }
@@ -112,6 +139,7 @@ impl std::error::Error for ConfigError {}
 pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environment) -> Result<Command, ConfigError> {
     let mut arguments = arguments.into_iter();
     let mut requested_port = None;
+    let mut requested_body_limit = None;
     let mut requested_mocks = None;
     let mut requested_data_dir = None;
     let mut no_persist = false;
@@ -121,6 +149,9 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
             "-h" | "--help" => return Ok(Command::Help),
             "-p" | "--port" => {
                 requested_port = Some(arguments.next().ok_or(ConfigError::MissingPortValue)?);
+            }
+            "--body-limit" => {
+                requested_body_limit = Some(arguments.next().ok_or(ConfigError::MissingBodyLimitValue)?);
             }
             "-m" | "--mocks" => {
                 requested_mocks = Some(arguments.next().ok_or(ConfigError::MissingMocksValue)?);
@@ -132,6 +163,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
             other => {
                 if let Some(value) = other.strip_prefix("--port=") {
                     requested_port = Some(value.to_string());
+                } else if let Some(value) = other.strip_prefix("--body-limit=") {
+                    requested_body_limit = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--mocks=") {
                     requested_mocks = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--data-dir=") {
@@ -148,6 +181,11 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .map(|value| parse_port(&value))
         .transpose()?
         .unwrap_or(DEFAULT_PORT);
+    let body_limit = requested_body_limit
+        .or(environment.body_limit.filter(|value| !value.trim().is_empty()))
+        .map(|value| parse_body_limit(&value))
+        .transpose()?
+        .unwrap_or(DEFAULT_BODY_LIMIT);
     let mocks = requested_mocks
         .or(environment.mocks)
         .filter(|value| !value.trim().is_empty())
@@ -159,7 +197,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
     let persist = !(no_persist || parse_no_persist(environment.no_persist.as_deref().unwrap_or_default())?);
 
-    Ok(Command::Serve { port, mocks, data_dir, persist })
+    Ok(Command::Serve { port, mocks, data_dir, persist, body_limit })
 }
 
 /// Reads the variable that stands for `--no-persist`. Empty counts as not set.
@@ -169,6 +207,14 @@ fn parse_no_persist(value: &str) -> Result<bool, ConfigError> {
         "" | "0" | "false" | "no" => Ok(false),
         _ => Err(ConfigError::InvalidNoPersist(value.to_string())),
     }
+}
+
+/// Reads a number of bytes. Zero is a limit too: it refuses every request that has a body.
+fn parse_body_limit(value: &str) -> Result<u64, ConfigError> {
+    value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidBodyLimit(value.to_string()))
 }
 
 fn parse_port(value: &str) -> Result<u16, ConfigError> {
@@ -224,7 +270,36 @@ mod tests {
     }
 
     fn serving(port: u16, mocks: Option<&str>, data_dir: &str, persist: bool) -> Result<Command, ConfigError> {
-        Ok(Command::Serve { port, mocks: mocks.map(PathBuf::from), data_dir: PathBuf::from(data_dir), persist })
+        Ok(Command::Serve {
+            port,
+            mocks: mocks.map(PathBuf::from),
+            data_dir: PathBuf::from(data_dir),
+            persist,
+            body_limit: DEFAULT_BODY_LIMIT,
+        })
+    }
+
+    /// The command line and the variable of the body limit.
+    fn parsed_for_body_limit(arguments: &[&str], body_limit_variable: Option<&str>) -> Result<Command, ConfigError> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.to_string());
+        let environment = Environment {
+            body_limit: body_limit_variable.map(str::to_string),
+            ..Environment::default()
+        };
+
+        parse(arguments, environment)
+    }
+
+    fn serve_up_to(body_limit: u64) -> Result<Command, ConfigError> {
+        Ok(Command::Serve {
+            port: DEFAULT_PORT,
+            mocks: None,
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            persist: true,
+            body_limit,
+        })
     }
 
     fn serve(port: u16) -> Result<Command, ConfigError> {
@@ -241,6 +316,46 @@ mod tests {
 
     fn serve_in_memory() -> Result<Command, ConfigError> {
         serving(DEFAULT_PORT, None, DEFAULT_DATA_DIR, false)
+    }
+
+    #[test]
+    fn limits_a_body_to_ten_megabytes_when_nothing_is_given() {
+        assert_eq!(DEFAULT_BODY_LIMIT, 10_485_760);
+        assert_eq!(parsed_for_body_limit(&[], None), serve_up_to(DEFAULT_BODY_LIMIT));
+        assert_eq!(parsed_for_body_limit(&[], Some("")), serve_up_to(DEFAULT_BODY_LIMIT));
+        assert_eq!(parsed_for_body_limit(&[], Some("  ")), serve_up_to(DEFAULT_BODY_LIMIT));
+    }
+
+    #[test]
+    fn reads_the_body_limit_from_the_argument_in_every_spelling() {
+        assert_eq!(parsed_for_body_limit(&["--body-limit", "1024"], None), serve_up_to(1024));
+        assert_eq!(parsed_for_body_limit(&["--body-limit=1024"], None), serve_up_to(1024));
+        assert_eq!(parsed_for_body_limit(&["--body-limit", "0"], None), serve_up_to(0));
+    }
+
+    #[test]
+    fn reads_the_body_limit_from_the_variable_and_the_argument_wins() {
+        assert_eq!(parsed_for_body_limit(&[], Some("2048")), serve_up_to(2048));
+        assert_eq!(parsed_for_body_limit(&["--body-limit", "1024"], Some("2048")), serve_up_to(1024));
+        assert_eq!(parsed_for_body_limit(&["--body-limit", "1024"], Some("not a number")), serve_up_to(1024));
+    }
+
+    #[test]
+    fn refuses_a_value_that_is_not_a_number_of_bytes() {
+        for value in ["abc", "-1", "1.5", "10m", "10MB", ""] {
+            assert_eq!(
+                parsed_for_body_limit(&["--body-limit", value], None),
+                Err(ConfigError::InvalidBodyLimit(value.to_string())),
+                "{value}"
+            );
+        }
+
+        assert_eq!(parsed_for_body_limit(&[], Some("10m")), Err(ConfigError::InvalidBodyLimit("10m".to_string())));
+    }
+
+    #[test]
+    fn refuses_a_body_limit_argument_without_a_value() {
+        assert_eq!(parsed_for_body_limit(&["--body-limit"], None), Err(ConfigError::MissingBodyLimitValue));
     }
 
     #[test]

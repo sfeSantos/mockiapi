@@ -12,6 +12,10 @@ pub enum MockError {
     MethodNotAllowed,
     Unauthorized,
     RateLimited,
+    /// The request body is larger than the server accepts.
+    PayloadTooLarge,
+    /// The request body stopped arriving before its end.
+    UnreadableBody,
     InvalidGraphQLRequest,
     InvalidGrpcRequest,
     /// A GraphQL mock with dynamic variables did not come out as JSON for this request.
@@ -25,7 +29,10 @@ impl MockError {
             MockError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             MockError::Unauthorized => StatusCode::UNAUTHORIZED,
             MockError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            MockError::InvalidGraphQLRequest | MockError::InvalidGrpcRequest => StatusCode::BAD_REQUEST,
+            MockError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            MockError::UnreadableBody | MockError::InvalidGraphQLRequest | MockError::InvalidGrpcRequest => {
+                StatusCode::BAD_REQUEST
+            }
             MockError::InvalidMockTemplate => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -36,6 +43,8 @@ impl MockError {
             MockError::MethodNotAllowed => "Method not allowed\n",
             MockError::Unauthorized => "Unauthorized\n",
             MockError::RateLimited => "Rate limit exceeded\n",
+            MockError::PayloadTooLarge => "Request body too large\n",
+            MockError::UnreadableBody => "Request body could not be read\n",
             MockError::InvalidGraphQLRequest => "Invalid GraphQL request\n",
             MockError::InvalidGrpcRequest => "Invalid gRPC request\n",
             MockError::InvalidMockTemplate => "The mock is not valid JSON once its placeholders are filled\n",
