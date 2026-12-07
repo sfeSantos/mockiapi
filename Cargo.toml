@@ -15,21 +15,21 @@ categories = ["development-tools::testing", "web-programming::http-server"]
 include = ["/src", "/build.rs", "/frontend/dist", "/README.md", "/LICENSE", "/LICENSE-APACHE"]
 
 [dependencies]
-futures-util = "0.3.31"
-serde = { version = "1.0.219", features = ["derive"] }
-serde_json = { version = "1.0.140", features = ["raw_value"] }
-tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
-uuid = { version = "1.16.0", features = ["v4"] }
+futures-util = "0.3.34"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
+uuid = { version = "1.26.1", features = ["v4"] }
 warp = "0.3.7"
-bytes = "1.10.1"
-log = "0.4.26"
-base64 = "0.22.1"
+bytes = "1.12.2"
+log = "0.4.35"
+base64 = "0.23.1"
 urlencoding = "2.1.3"
-env_logger = "0.11.7"
-form_urlencoded = "1.2.1"
+env_logger = "0.11.12"
+form_urlencoded = "1.2.3"
 graphql-parser = "0.4.1"
 rust-embed = { version = "8.14.0", features = ["mime-guess"] }
-serde_norway = "0.9"
+serde_norway = "0.9.42"
 
 # The binary is built once and run many times, so the build spends its time on the code:
 # the whole program is optimized as one unit. Panics still unwind, because a request that
@@ -48,8 +48,8 @@ perf = { level = "warn", priority = -1 }
 
 [dev-dependencies]
 # Only checks the timestamp the server writes by itself.
-chrono = "0.4.40"
-criterion = { version = "0.5", default-features = false }
+chrono = "0.4.45"
+criterion = { version = "0.8", default-features = false }
 
 [[bench]]
 name = "hot_paths"
