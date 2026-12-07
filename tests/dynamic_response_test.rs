@@ -383,6 +383,35 @@ async fn test_graphql_endpoint_rejects_a_query_that_does_not_parse() {
 }
 
 #[tokio::test]
+async fn test_graphql_endpoint_answers_an_anonymous_mutation() {
+    let filter = routes(vec![("/api/graphql", graphql_endpoint("uploads/graphql.json"))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({ "query": "mutation { created: createUser { user { id } } }" }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res.body()), json!({ "data": { "created": { "user": { "id": "789" } } } }));
+}
+
+#[tokio::test]
+async fn test_graphql_endpoint_rejects_two_operations_with_no_operation_name() {
+    let filter = routes(vec![("/api/graphql", graphql_endpoint("uploads/graphql.json"))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({ "query": "query getUser { id } query getUsers { id }" }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_grpc_endpoint_applies_the_delay_once() {
     let registry = Arc::new(GrpcRegistry::new());
     registry

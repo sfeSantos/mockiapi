@@ -345,7 +345,7 @@ These credentials are test data. The server stores them as plain text and return
 
 ## 6. Mock a GraphQL API
 
-A GraphQL endpoint takes one file that describes every operation it answers. The file has a `query` section and a `mutation` section. Inside each, the key is the operation name and `data` is the full object that operation can return.
+A GraphQL endpoint takes one file that describes every operation it answers. The file has a `query` section and a `mutation` section. Inside each, the key is the operation name, or the root field of an operation with no name, and `data` is the full object that operation can return.
 
 Create `graphql.json`:
 
@@ -401,9 +401,25 @@ curl -X POST http://localhost:3001/api/graphql \
 What the request has to look like:
 
 - The body is JSON with a `query` field holding the GraphQL text.
-- The operation must be a **named** query or mutation. `{ id }` with no name, or a subscription, gets `400 Invalid GraphQL request`.
-- A name that is not in the file gets `404 Resource not found`.
-- Arguments and variables are accepted by the parser and ignored. The answer depends only on the operation name and the selected fields.
+- The operation is a query or a mutation. A subscription gets `400 Invalid GraphQL request`.
+- When the text has several operations, `operationName` says which one to answer. Leaving it out, or naming an operation the text does not have, gets `400 Invalid GraphQL request`.
+- Fragments, named and inline, are expanded where they are spread. There is no schema, so a type condition is not checked: every fragment applies.
+- A field with an alias is answered under the alias: `query getUser { identifier: id }` gives `{"data":{"identifier":"123"}}`.
+- `__typename` is answered only when the file has it. Add it to `data` if your client asks for it.
+- Arguments and variables are accepted by the parser and ignored. The answer depends only on the operation and the selected fields.
+
+An operation does not need a name that is in the file. With no name, or with a name the file does not have, the first root field picks the mock and the answer is nested under that field, as a GraphQL server would send it:
+
+```bash
+curl -X POST http://localhost:3001/api/graphql \
+  -d '{ "query": "mutation { created: createUser { user { id } } }" }'
+```
+
+```json
+{"data":{"created":{"user":{"id":"789"}}}}
+```
+
+The operation name is tried first, so `query getUser { id }` keeps its flat answer. Only the first root field is looked up: a second root field in the same operation is not answered. When neither the operation name nor the first root field is in the file, the answer is `404 Resource not found`.
 
 A longer sample file is in `uploads/graphql.json`.
 
@@ -792,7 +808,7 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 
 | Status | Body | When |
 |---|---|---|
-| 400 | `Invalid GraphQL request` | The GraphQL body is not a named query or mutation |
+| 400 | `Invalid GraphQL request` | The GraphQL body is not a query or mutation, or has several operations and no `operationName` that picks one |
 | 400 | `Invalid gRPC request` | The gRPC body has no `service` or `rpc` |
 | 401 | `Unauthorized` | Missing or wrong `Authorization` header |
 | 404 | `Resource not found` | No endpoint matches the path |
