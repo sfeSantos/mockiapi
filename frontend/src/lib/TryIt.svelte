@@ -56,37 +56,39 @@
     </div>
 
     {#if trial && endpoint}
-        <form onsubmit={submit}>
-            <div class="request-line">
-                <select aria-label="Method" bind:value={trial.method}>
-                    {#each endpoint.method as method}
-                        <option value={method}>{method}</option>
-                    {/each}
-                </select>
-                <input type="text" class="code" aria-label="Request path" bind:value={trial.url} />
+        <div class="trial-request">
+            <form onsubmit={submit}>
+                <div class="request-line">
+                    <select aria-label="Method" bind:value={trial.method}>
+                        {#each endpoint.method as method}
+                            <option value={method}>{method}</option>
+                        {/each}
+                    </select>
+                    <input type="text" class="code" aria-label="Request path" bind:value={trial.url} />
+                </div>
+
+                {#if !NO_BODY_METHODS.includes(trial.method)}
+                    <label for="trial-body">Body</label>
+                    <textarea id="trial-body" class="code" rows="4" bind:value={trial.body}></textarea>
+                {/if}
+
+                {#if credentials}
+                    <label class="check">
+                        <input type="checkbox" checked={trial.authorization !== null} onchange={toggleCredentials} />
+                        <span>Send the registered credentials</span>
+                    </label>
+                {/if}
+
+                <button class="btn-primary" type="submit" disabled={sending}>{sending ? 'Sending' : 'Send'}</button>
+            </form>
+
+            <div class="block">
+                <span class="block-label">curl</span>
+                <pre class="curl">{curl}</pre>
             </div>
-
-            {#if !NO_BODY_METHODS.includes(trial.method)}
-                <label for="trial-body">Body</label>
-                <textarea id="trial-body" class="code" rows="4" bind:value={trial.body}></textarea>
-            {/if}
-
-            {#if credentials}
-                <label class="check">
-                    <input type="checkbox" checked={trial.authorization !== null} onchange={toggleCredentials} />
-                    <span>Send the registered credentials</span>
-                </label>
-            {/if}
-
-            <button class="btn-primary" type="submit" disabled={sending}>{sending ? 'Sending' : 'Send'}</button>
-        </form>
-
-        <div class="block">
-            <span class="block-label">curl</span>
-            <pre>{curl}</pre>
         </div>
 
-        <div class="block" aria-live="polite">
+        <div class="block trial-response" aria-live="polite">
             <div class="block-heading">
                 <span class="block-label">Response</span>
                 {#if result}
