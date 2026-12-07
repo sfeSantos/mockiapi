@@ -460,3 +460,32 @@ async fn file_of_the_first_version_is_restored_and_saved_again_by_name() {
 
     server.clear().await;
 }
+
+#[tokio::test]
+async fn graphql_endpoint_with_dynamic_variables_fills_its_mock_after_a_restart() {
+    let file = endpoints_file("graphql-template");
+    let (server, _) = Server::start(&file).await;
+
+    server
+        .register(&[
+            ("path", "/persist/graphql-template"),
+            ("methods", "POST"),
+            ("isGraphQL", "true"),
+            ("with_dynamic_vars", "true"),
+            ("file", r#"{ "query": { "user": { "data": { "id": {{id}}, "name": "{{name}}" } } } }"#),
+        ])
+        .await;
+
+    let call = json!({ "query": "query ($name: String) { user(id: 7, name: $name) { id name } }", "variables": { "name": "Ana" } })
+        .to_string();
+    let before = server.call("POST", "/persist/graphql-template", &call).await;
+
+    let (restarted, restored) = Server::start(&file).await;
+
+    assert_eq!(restored, Restored { loaded: 1, skipped: Vec::new() });
+    assert_eq!(restarted.list().await[0]["with_dynamic_vars"], true);
+    assert_eq!(before, (StatusCode::OK, r#"{"data":{"user":{"id":7,"name":"Ana"}}}"#.to_string()));
+    assert_eq!(restarted.call("POST", "/persist/graphql-template", &call).await, before);
+
+    restarted.clear().await;
+}

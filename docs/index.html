@@ -738,7 +738,7 @@ curl -H "Authorization: Bearer my-secret-token" \
       <div>
         <h3>GraphQL queries and mutations</h3>
         <p>One file describes every operation the endpoint answers, in a <code>query</code> and a <code>mutation</code> section. The operation name picks the mock, and the answer carries only the fields the request selected, nested ones included.</p>
-        <p>The endpoint is always <code>POST /api/graphql</code>. Fragments are expanded, aliases are used as keys and <code>operationName</code> picks one of several operations. An operation with no name is matched by its first root field. Arguments and variables are accepted and ignored.</p>
+        <p>The endpoint is always <code>POST /api/graphql</code>. Fragments are expanded, aliases are used as keys and <code>operationName</code> picks one of several operations. An operation with no name is matched by its first root field. With dynamic variables on, <code>{{name}}</code> placeholders in a mock are filled from the variables of the request and the arguments of its root fields. With it off, arguments and variables are accepted and ignored.</p>
       </div>
       <div>
 <pre><span class="comment"># graphql.json</span>

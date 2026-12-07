@@ -1,7 +1,9 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 /// The values a template can refer to, by name.
 ///
@@ -20,6 +22,23 @@ const CLOSE: &str = "}}";
 ///
 /// The template is walked once and the result is written into a single buffer.
 pub fn replace_variables(template: &str, variables: &Variables<'_>) -> String {
+    rewrite_placeholders(template, |output, name| push_value(output, name, variables))
+}
+
+/// Writes a number over every placeholder of a template, a digit for each byte, so that
+/// the result is as long as the template and everything else sits at the same offset.
+///
+/// A template whose bare placeholders stand where a value goes, as in `"id": {{id}}`,
+/// becomes JSON this way, and can be read as JSON to find where its parts are.
+pub(crate) fn mask_placeholders(template: &str) -> String {
+    rewrite_placeholders(template, |output, name| {
+        output.extend(std::iter::repeat_n('1', OPEN.len() + name.len() + CLOSE.len()));
+    })
+}
+
+/// Copies a template, calling `write` with the name of each placeholder to write what
+/// goes in its place.
+fn rewrite_placeholders(template: &str, mut write: impl FnMut(&mut String, &str)) -> String {
     let mut output = String::with_capacity(template.len());
     let mut remaining = template;
 
@@ -34,7 +53,7 @@ pub fn replace_variables(template: &str, variables: &Variables<'_>) -> String {
 
         match name {
             Some(name) => {
-                push_value(&mut output, name, variables);
+                write(&mut output, name);
                 remaining = &after_open[name.len() + CLOSE.len()..];
             }
             // Not a placeholder: keep one brace and look again from the next character,
@@ -65,6 +84,48 @@ fn push_value(output: &mut String, name: &str, variables: &Variables<'_>) {
             output.push_str(CLOSE);
         }
     }
+}
+
+/// JSON text, borrowed from where it was read unless it has an escape to resolve.
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+pub(crate) struct Text<'json>(#[serde(borrow)] pub(crate) Cow<'json, str>);
+
+/// Lets a map keyed by `Text` be searched with a plain `&str`. The derived `Hash` and `Eq`
+/// are those of the text itself, as `Borrow` asks.
+impl Borrow<str> for Text<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The top-level fields of a JSON object, or nothing when the text is not one.
+///
+/// Only the names are parsed. What a field holds is checked to be JSON and kept as the
+/// text that was written, so a large nested value is never built into a tree.
+pub(crate) fn json_fields(json: &[u8]) -> Option<HashMap<Text<'_>, &RawValue>> {
+    serde_json::from_slice(json).ok()
+}
+
+/// Reads the top-level fields of a JSON object body. Any other body adds nothing.
+pub(crate) fn insert_body_fields<'body>(body: &'body [u8], variables: &mut Variables<'body>) {
+    let Some(fields) = json_fields(body) else {
+        return;
+    };
+
+    for (name, value) in fields {
+        variables.insert(name.0, field_text(value));
+    }
+}
+
+/// A string is given without its quotes. Anything else is given as it was written.
+pub(crate) fn field_text(value: &RawValue) -> Cow<'_, str> {
+    let written = value.get();
+
+    if !written.starts_with('"') {
+        return Cow::Borrowed(written);
+    }
+
+    serde_json::from_str::<Text>(written).map_or(Cow::Borrowed(written), |text| text.0)
 }
 
 const SECONDS_IN_A_DAY: u64 = 86_400;
@@ -115,6 +176,13 @@ mod tests {
             .iter()
             .map(|(name, value)| (Cow::Borrowed(*name), Cow::Borrowed(*value)))
             .collect()
+    }
+
+    fn body_fields(body: &[u8]) -> Variables<'_> {
+        let mut variables = Variables::new();
+        insert_body_fields(body, &mut variables);
+
+        variables
     }
 
     fn timestamp(moment: SystemTime) -> String {
@@ -187,5 +255,53 @@ mod tests {
     #[test]
     fn template_without_placeholders_is_returned_as_is() {
         assert_eq!(replace_variables(r#"{"plain":true}"#, &Variables::new()), r#"{"plain":true}"#);
+    }
+
+    #[test]
+    fn mask_is_as_long_as_the_template_and_moves_nothing() {
+        let template = r#"{"id": {{id}}, "olá": "{{nome}} ✓", "{{não}}": {{ no }} {{{x}}}"#;
+        let masked = mask_placeholders(template);
+
+        assert_eq!(masked, r#"{"id": 111111, "olá": "11111111 ✓", "11111111": {{ no }} {11111}"#);
+        assert_eq!(masked.len(), template.len());
+    }
+
+    #[test]
+    fn reads_the_fields_of_a_json_object() {
+        let variables = body_fields(br#"{"name":"John","age":30,"admin":true,"tags":["a"]}"#);
+
+        assert_eq!(variables["name"], "John");
+        assert_eq!(variables["age"], "30");
+        assert_eq!(variables["admin"], "true");
+        assert_eq!(variables["tags"], r#"["a"]"#);
+    }
+
+    #[test]
+    fn string_field_loses_its_quotes_and_its_escapes() {
+        let variables = body_fields(br#"{"plain":"John","escaped":"line\nbreak \"quoted\" \u00e9","na\u006de":"x"}"#);
+
+        assert_eq!(variables["plain"], "John");
+        assert_eq!(variables["escaped"], "line\nbreak \"quoted\" \u{e9}");
+        assert_eq!(variables["name"], "x");
+    }
+
+    #[test]
+    fn nested_field_is_kept_as_the_body_wrote_it() {
+        let variables = body_fields(br#"{"profile": { "age": 30 }, "none": null}"#);
+
+        assert_eq!(variables["profile"], r#"{ "age": 30 }"#);
+        assert_eq!(variables["none"], "null");
+    }
+
+    #[test]
+    fn body_that_stops_being_json_adds_nothing() {
+        assert!(body_fields(br#"{"name":"John","age":}"#).is_empty());
+    }
+
+    #[test]
+    fn ignores_a_body_that_is_not_a_json_object() {
+        assert!(body_fields(b"").is_empty());
+        assert!(body_fields(b"plain text").is_empty());
+        assert!(body_fields(b"[1,2,3]").is_empty());
     }
 }

@@ -14,6 +14,8 @@ pub enum MockError {
     RateLimited,
     InvalidGraphQLRequest,
     InvalidGrpcRequest,
+    /// A GraphQL mock with dynamic variables did not come out as JSON for this request.
+    InvalidMockTemplate,
 }
 
 impl MockError {
@@ -24,6 +26,7 @@ impl MockError {
             MockError::Unauthorized => StatusCode::UNAUTHORIZED,
             MockError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             MockError::InvalidGraphQLRequest | MockError::InvalidGrpcRequest => StatusCode::BAD_REQUEST,
+            MockError::InvalidMockTemplate => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -35,6 +38,7 @@ impl MockError {
             MockError::RateLimited => "Rate limit exceeded\n",
             MockError::InvalidGraphQLRequest => "Invalid GraphQL request\n",
             MockError::InvalidGrpcRequest => "Invalid gRPC request\n",
+            MockError::InvalidMockTemplate => "The mock is not valid JSON once its placeholders are filled\n",
         }
     }
 
