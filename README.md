@@ -54,7 +54,7 @@ Run it from the repository root. It uses the `docker-compose.yml` there, which s
 
 ### From source
 
-Install [Rust](https://www.rust-lang.org/tools/install) and [Node.js with npm](https://nodejs.org/), then:
+Install [Rust](https://www.rust-lang.org/tools/install) and [Node.js with npm](https://nodejs.org/) (20.19 or newer), then:
 
 ```bash
 # Linux or macOS
