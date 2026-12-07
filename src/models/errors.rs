@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use warp::http::{Response, StatusCode};
-use warp::hyper::Body;
+use bytes::Bytes;
 use crate::models::InvalidRateLimit;
 use crate::routing::Miss;
 
@@ -38,8 +38,8 @@ impl MockError {
         }
     }
 
-    pub fn into_response(self) -> Response<Body> {
-        let mut response = Response::new(Body::from(self.message()));
+    pub fn into_response(self) -> Response<Bytes> {
+        let mut response = Response::new(Bytes::from_static(self.message().as_bytes()));
         *response.status_mut() = self.status();
 
         response

@@ -4,7 +4,6 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use warp::http::Response;
-use warp::hyper::Body;
 use crate::middlewares::dynamic_vars::{replace_variables, Variables};
 use crate::routing::Route;
 use crate::utils::json_response;
@@ -13,7 +12,7 @@ use crate::utils::json_response;
 /// endpoint asked for dynamic variables.
 ///
 /// Without them the stored bytes are shared with the response, not copied.
-pub fn respond(route: &Route, content: &Bytes, path: &str, query: &str, body: &[u8]) -> Response<Body> {
+pub fn respond(route: &Route, content: &Bytes, path: &str, query: &str, body: &[u8]) -> Response<Bytes> {
     let endpoint = &route.endpoint;
 
     if !endpoint.with_dynamic_vars.unwrap_or(false) {

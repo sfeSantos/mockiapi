@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use bytes::Bytes;
 use warp::http::{Method, Response};
-use warp::hyper::Body;
 use warp::path::FullPath;
 use crate::handlers::{graphql, grpc, rest};
 use crate::middlewares::grpc_registry::GrpcRegistry;
@@ -18,7 +17,7 @@ pub async fn serve_dynamic_response(
     body: Bytes,
     endpoints: Endpoints,
     grpc_registry: Arc<GrpcRegistry>,
-) -> Response<Body> {
+) -> Response<Bytes> {
     respond(method, path.as_str(), &query, auth_header.as_deref(), &body, &endpoints, &grpc_registry)
         .await
         .unwrap_or_else(MockError::into_response)
@@ -32,7 +31,7 @@ async fn respond(
     body: &[u8],
     endpoints: &Endpoints,
     grpc_registry: &GrpcRegistry,
-) -> Result<Response<Body>, MockError> {
+) -> Result<Response<Bytes>, MockError> {
     let route = endpoints.find(path, query, &method)?;
     let endpoint = &route.endpoint;
 

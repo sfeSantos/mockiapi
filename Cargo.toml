@@ -18,9 +18,9 @@ include = ["/src", "/build.rs", "/frontend/dist", "/README.md", "/LICENSE", "/LI
 futures-util = "0.3.34"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "net", "time", "sync"] }
 uuid = { version = "1.26.1", features = ["v4"] }
-warp = "0.3.7"
+warp = { version = "0.4.4", features = ["server", "multipart"] }
 bytes = "1.12.2"
 log = "0.4.35"
 base64 = "0.23.1"
@@ -47,6 +47,8 @@ complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 
 [dev-dependencies]
+# The integration tests send their requests through warp's test client.
+warp = { version = "0.4.4", features = ["test"] }
 # Only checks the timestamp the server writes by itself.
 chrono = "0.4.45"
 criterion = { version = "0.8", default-features = false }

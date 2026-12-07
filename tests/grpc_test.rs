@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use serde_json::{json, Value};
 use warp::http::{Response, StatusCode};
-use warp::hyper::Body;
+use bytes::Bytes;
 use mockiapi::handlers::grpc::respond;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::grpc::GrpcMockResponse;
 
 /// Sends a call the way a client does: as a JSON body naming the service and the RPC.
-async fn call(registry: &GrpcRegistry, service: &str, rpc: &str, request: Value) -> Response<Body> {
+async fn call(registry: &GrpcRegistry, service: &str, rpc: &str, request: Value) -> Response<Bytes> {
     let body = serde_json::to_vec(&json!({ "service": service, "rpc": rpc, "request": request })).unwrap();
 
     respond(&body, registry).await.unwrap()
@@ -31,8 +31,7 @@ async fn test_grpc_handler_success() {
     
     assert_eq!(res.status(), StatusCode::OK);
 
-    let body = warp::hyper::body::to_bytes(res.into_body()).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(res.body()).unwrap();
 
     assert_eq!(json, json!({"id": 1, "name": "Alice"}));
 }
@@ -45,8 +44,7 @@ async fn test_grpc_handler_not_found() {
 
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-    let body = warp::hyper::body::to_bytes(res.into_body()).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(res.body()).unwrap();
 
     assert_eq!(json["error"], "Mock not found");
 }

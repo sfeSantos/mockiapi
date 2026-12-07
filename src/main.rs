@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
+use tokio::net::TcpListener;
 use warp::Filter;
 use mockiapi::access_log::access_log;
 use mockiapi::config::{self, Command, Environment, USAGE};
@@ -49,8 +50,8 @@ async fn main() {
 
     let address = SocketAddr::from(([0, 0, 0, 0], port));
     // Binding first means the line below is only printed once the port is really taken.
-    let server = match warp::serve(routes).try_bind_ephemeral(address) {
-        Ok((_, server)) => server,
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
         Err(error) => {
             eprintln!("error: could not listen on port {port}: {error}");
             eprintln!("Is another server using it? Choose another port with --port <PORT>.");
@@ -59,7 +60,7 @@ async fn main() {
     };
 
     println!(".: Server running at http://localhost:{port}");
-    server.await;
+    warp::serve(routes).incoming(listener).run().await;
 }
 
 /// Creates the directory the endpoints and their responses are kept in, which is not part

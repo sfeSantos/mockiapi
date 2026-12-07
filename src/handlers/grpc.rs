@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 use serde::Deserialize;
 use warp::http::{Response, StatusCode};
-use warp::hyper::Body;
+use bytes::Bytes;
 use crate::middlewares::grpc_registry::GrpcRegistry;
 use crate::models::MockError;
 use crate::utils::json_response;
@@ -20,13 +20,13 @@ struct GrpcCall<'a> {
 }
 
 /// Answers a simulated gRPC call sent as a JSON body.
-pub async fn respond(body: &[u8], registry: &GrpcRegistry) -> Result<Response<Body>, MockError> {
+pub async fn respond(body: &[u8], registry: &GrpcRegistry) -> Result<Response<Bytes>, MockError> {
     let call = serde_json::from_slice::<GrpcCall>(body).map_err(|_| MockError::InvalidGrpcRequest)?;
 
     Ok(answer(&call.service, &call.rpc, registry).await)
 }
 
-async fn answer(service: &str, method: &str, registry: &GrpcRegistry) -> Response<Body> {
+async fn answer(service: &str, method: &str, registry: &GrpcRegistry) -> Response<Bytes> {
     let Some(mock) = registry.get_mock(service, method) else {
         return json_response(StatusCode::NOT_FOUND, MOCK_NOT_FOUND);
     };
