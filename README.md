@@ -417,6 +417,7 @@ What the request has to look like:
 - The operation is a query or a mutation. A subscription gets `400 Invalid GraphQL request`.
 - When the text has several operations, `operationName` says which one to answer. Leaving it out, or naming an operation the text does not have, gets `400 Invalid GraphQL request`.
 - Fragments, named and inline, are expanded where they are spread. There is no schema, so a type condition is not checked: every fragment applies.
+- A request whose fragments spread each other so many times that expanding them passes a fixed amount of work gets `400 Invalid GraphQL request`. The limit is far above what a query written for a real client needs.
 - A field with an alias is answered under the alias: `query getUser { identifier: id }` gives `{"data":{"identifier":"123"}}`.
 - `__typename` is answered only when the file has it. Add it to `data` if your client asks for it.
 - Arguments and variables do not choose the mock: that depends only on the operation and its first root field. With **Dynamic Vars** on they fill `{{name}}` placeholders in the answer, as described below. Without it they are ignored.
@@ -876,7 +877,7 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 
 | Status | Body | When |
 |---|---|---|
-| 400 | `Invalid GraphQL request` | The GraphQL body is not a query or mutation, or has several operations and no `operationName` that picks one |
+| 400 | `Invalid GraphQL request` | The GraphQL body is not a query or mutation, has several operations and no `operationName` that picks one, or expands too many fragment fields |
 | 400 | `Invalid gRPC request` | The gRPC body has no `service` or `rpc` |
 | 400 | `Request body could not be read` | The request body stopped arriving before its end |
 | 401 | `Unauthorized` | Missing or wrong `Authorization` header |
