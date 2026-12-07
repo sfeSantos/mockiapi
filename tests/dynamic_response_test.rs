@@ -411,6 +411,34 @@ async fn test_graphql_endpoint_rejects_two_operations_with_no_operation_name() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
+/// Twelve fragments where each one spreads the next four times: a few hundred bytes that
+/// expand to sixteen million fields.
+fn graphql_fan_out(operation: &str) -> String {
+    let mut query = format!("{operation} {{ ...F0 }}");
+
+    for index in 0..12 {
+        let body = if index == 11 { "id name(first: 1)".to_string() } else { format!("...F{} ", index + 1).repeat(4) };
+        query.push_str(&format!(" fragment F{index} on User {{ {body} }}"));
+    }
+
+    query
+}
+
+#[tokio::test]
+async fn test_graphql_endpoint_rejects_fragments_that_fan_out() {
+    let filter = routes(vec![("/api/graphql", graphql_endpoint("uploads/graphql.json"))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({ "query": graphql_fan_out("query getUser") }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(res.body(), "Invalid GraphQL request\n");
+}
+
 #[tokio::test]
 async fn test_grpc_endpoint_applies_the_delay_once() {
     let registry = Arc::new(GrpcRegistry::new());
@@ -566,6 +594,21 @@ async fn test_graphql_endpoint_fills_its_mock_from_the_arguments_and_the_variabl
 
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.body(), r#"{"data":{"createUser":{"id":7,"name":"Ana"}}}"#);
+}
+
+#[tokio::test]
+async fn test_graphql_endpoint_with_dynamic_variables_rejects_fragments_that_fan_out() {
+    let filter = routes(vec![("/api/graphql", templated_graphql_endpoint(CREATE_USER_TEMPLATE))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({ "query": graphql_fan_out("mutation createUser") }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(res.body(), "Invalid GraphQL request\n");
 }
 
 #[tokio::test]

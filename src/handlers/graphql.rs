@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::error::Error;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -8,7 +9,7 @@ use graphql_parser::parse_query;
 use graphql_parser::query::{
     Definition, Field, FragmentDefinition, OperationDefinition, Selection, SelectionSet, Value as Argument,
 };
-use serde::ser::SerializeMap;
+use serde::ser::{Error as _, SerializeMap};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -74,7 +75,8 @@ pub fn respond(status: StatusCode, mock: &GraphQlMock, body: &[u8]) -> Result<Re
 ///
 /// Returns `Ok(None)` when the document has no mock for the operation, and an error when
 /// the body is not a query or mutation, does not say which of several operations to run,
-/// or fills a template with something that does not leave it as JSON.
+/// asks for more work through its fragments than `FRAGMENT_STEP_LIMIT` allows, or fills a
+/// template with something that does not leave it as JSON.
 pub fn process_graphql(body: &str, mock: &GraphQlMock) -> Result<Option<Vec<u8>>, MockError> {
     let request: GraphQLRequest = serde_json::from_str(body).map_err(|_| InvalidGraphQLRequest)?;
     let document = parse_query::<&str>(&request.query).map_err(|_| InvalidGraphQLRequest)?;
@@ -85,7 +87,8 @@ pub fn process_graphql(body: &str, mock: &GraphQlMock) -> Result<Option<Vec<u8>>
         OperationDefinition::SelectionSet(selection_set) => ("query", None, selection_set),
         OperationDefinition::Subscription(_) => return Err(InvalidGraphQLRequest.into()),
     };
-    let fragments = Fragments::of(&document.definitions);
+    let steps = Cell::new(0);
+    let fragments = Fragments::of(&document.definitions, &steps);
 
     // Both kinds of mock end in the same `data` to select from, so that the answer is
     // written in one place. `filled` holds what a template was parsed into until then.
@@ -111,12 +114,22 @@ pub fn process_graphql(body: &str, mock: &GraphQlMock) -> Result<Option<Vec<u8>>
         }
     };
 
+    // Looking for the first root field may already have spent the steps, and then what was
+    // found, or not found, is not to be trusted.
+    fragments.refuse_if_spent()?;
+
     let Some((found_by, data)) = found else {
         return Ok(None);
     };
 
-    // Serializing cannot fail: the keys are strings and every value comes from a `Value`.
-    Ok(Some(serde_json::to_vec(&answer(found_by, data, selection_set, fragments)).unwrap_or_default()))
+    // The answer is written whole into a buffer of its own before any of it is sent, so a
+    // request refused half way sends none of it. Nothing else fails here: the keys are
+    // strings and every value comes from a `Value`.
+    let written = serde_json::to_vec(&answer(found_by, data, selection_set, fragments))
+        .map_err(|_| InvalidGraphQLRequest)?;
+    fragments.refuse_if_spent()?;
+
+    Ok(Some(written))
 }
 
 /// The `data` of a template once its placeholders are filled from the request, parsed.
@@ -134,6 +147,9 @@ fn filled_data<'query>(
         return Ok(None);
     };
     let variables = operation_variables(variables, selection_set, fragments);
+
+    // A walk cut short left arguments out, so the template is not filled with what it found.
+    fragments.refuse_if_spent()?;
 
     serde_json::from_str(&replace_variables(template, &variables))
         .map(Some)
@@ -487,6 +503,8 @@ impl<'answer, 'query> Selected<'answer, 'query> {
             }
             Selection::FragmentSpread(spread) => match self.fragments.spread(spread.fragment_name, depth) {
                 Some(fragment) => self.write_fields(object, fields, &fragment.selection_set.items, depth + 1, Some(&after)),
+                // What is written from here on is thrown away, so the writing stops.
+                None if self.fragments.are_spent() => Err(M::Error::custom(InvalidGraphQLRequest)),
                 None => Ok(()),
             },
         }
@@ -557,6 +575,20 @@ fn response_key<'query>(field: &Field<'query, &'query str>) -> &'query str {
     field.alias.unwrap_or(field.name)
 }
 
+/// How many steps a request may spend following its fragment spreads. A step is a
+/// definition looked at to find the fragment a spread names, or a selection of a fragment
+/// that is entered. Every spread followed is counted, whether to write its fields, to find
+/// the root fields and their arguments, or to check that a key is not asked for again
+/// further on.
+///
+/// Fragments are the one part of a query whose work grows faster than its text. A dozen
+/// fragments that each spread the next one four times fit in a few hundred bytes and expand
+/// to sixteen million fields, and the depth limit does not stop that: it stops a cycle, not
+/// a fan-out. With this limit the work done through spreads is bounded however the
+/// fragments are arranged, at a few milliseconds in the worst case. A query that a client
+/// really sends spends a few dozen steps for each object it is answered with.
+const FRAGMENT_STEP_LIMIT: usize = 1_000_000;
+
 /// The definitions of a document, where a selection looks up the fragments it spreads.
 #[derive(Clone, Copy)]
 struct Fragments<'document, 'query> {
@@ -564,32 +596,58 @@ struct Fragments<'document, 'query> {
     /// How many spreads deep a selection is followed. No chain of distinct fragments is
     /// longer than their number, so this is what stops a fragment that refers to itself.
     depth_limit: usize,
+    /// The steps the request has spent so far, counted against `FRAGMENT_STEP_LIMIT`.
+    steps: &'document Cell<usize>,
 }
 
 impl<'document, 'query> Fragments<'document, 'query> {
 
-    fn of(definitions: &'document [Definition<'query, &'query str>]) -> Self {
+    fn of(definitions: &'document [Definition<'query, &'query str>], steps: &'document Cell<usize>) -> Self {
         let depth_limit = definitions
             .iter()
             .filter(|definition| matches!(definition, Definition::Fragment(_)))
             .count();
 
-        Self { definitions, depth_limit }
+        Self { definitions, depth_limit, steps }
     }
 
     /// The fragment a spread at `depth` names, or nothing when the document does not define
-    /// it or the spread is past the depth limit.
+    /// it, the spread is past the depth limit or the request has spent its steps.
     fn spread(&self, name: &str, depth: usize) -> Option<&'document FragmentDefinition<'query, &'query str>> {
-        if depth == self.depth_limit {
+        if depth == self.depth_limit || self.are_spent() {
             return None;
         }
 
-        self.definitions
+        let found = self.definitions
             .iter()
-            .find_map(|definition| match definition {
-                Definition::Fragment(fragment) if fragment.name == name => Some(fragment),
+            .enumerate()
+            .find_map(|(position, definition)| match definition {
+                Definition::Fragment(fragment) if fragment.name == name => Some((position, fragment)),
                 _ => None,
-            })
+            });
+        let cost = match found {
+            Some((position, fragment)) => position + 1 + fragment.selection_set.items.len(),
+            None => self.definitions.len(),
+        };
+        self.steps.set(self.steps.get() + cost);
+
+        found
+            .map(|(_, fragment)| fragment)
+            .filter(|_| !self.are_spent())
+    }
+
+    /// Whether the request has spent more steps than it may. From then on no spread is
+    /// followed, and the request is refused whatever was written or found meanwhile.
+    fn are_spent(&self) -> bool {
+        self.steps.get() > FRAGMENT_STEP_LIMIT
+    }
+
+    fn refuse_if_spent(&self) -> Result<(), InvalidGraphQLRequest> {
+        if self.are_spent() {
+            return Err(InvalidGraphQLRequest);
+        }
+
+        Ok(())
     }
 }
 
@@ -639,6 +697,7 @@ fn first_field<'document, 'query>(
 mod tests {
     use super::*;
     use serde_json::json;
+    use crate::models::OperationTemplates;
 
     fn answer(query: &str, mock: &Value) -> String {
         let request = json!({ "query": query }).to_string();
@@ -735,6 +794,94 @@ mod tests {
 
         assert_eq!(answer(direct, &user_mock()), r#"{"data":{"id":"1"}}"#);
         assert_eq!(answer(through_another, &user_mock()), r#"{"data":{"id":"1","name":"John"}}"#);
+    }
+
+    /// `count` fragments where each one spreads the next `spreads` times and the last one
+    /// asks for `last`, under a query that spreads the first.
+    fn fan_out(count: usize, spreads: usize, last: &str) -> String {
+        let mut query = String::from("query getUser { ...F0 }");
+
+        for index in 0..count {
+            let body = if index + 1 == count { last.to_string() } else { format!("...F{} ", index + 1).repeat(spreads) };
+            query.push_str(&format!(" fragment F{index} on User {{ {body} }}"));
+        }
+
+        query
+    }
+
+    fn outcome(query: &str, mock: &GraphQlMock) -> Result<Option<Vec<u8>>, MockError> {
+        process_graphql(&json!({ "query": query }).to_string(), mock)
+    }
+
+    #[test]
+    fn fragments_that_fan_out_are_refused_quickly() {
+        let mock = GraphQlMock::Static(user_mock());
+        let started = std::time::Instant::now();
+
+        assert_eq!(outcome(&fan_out(12, 4, "id"), &mock), Err(MockError::InvalidGraphQLRequest));
+        assert_eq!(outcome(&fan_out(12, 4, "nickname"), &mock), Err(MockError::InvalidGraphQLRequest));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn fan_out_met_while_looking_for_the_first_root_field_is_refused() {
+        let mock = GraphQlMock::Static(json!({ "query": {} }));
+
+        assert_eq!(outcome(&fan_out(12, 4, "...Missing"), &mock), Err(MockError::InvalidGraphQLRequest));
+    }
+
+    #[test]
+    fn fan_out_met_while_checking_for_a_repeated_key_is_refused() {
+        let mock = GraphQlMock::Static(user_mock());
+        let query = fan_out(12, 4, "nickname").replace("query getUser {", "query getUser { id");
+
+        assert_eq!(outcome(&query, &mock), Err(MockError::InvalidGraphQLRequest));
+    }
+
+    #[test]
+    fn fan_out_met_while_gathering_the_arguments_is_refused() {
+        let templates = OperationTemplates::parse(br#"{ "query": { "getUser": { "data": { "id": "{{id}}" } } } }"#)
+            .expect("the document is a template");
+        let mock = GraphQlMock::Templated(Box::new(templates));
+
+        assert_eq!(outcome(&fan_out(12, 4, "user(id: 7)"), &mock), Err(MockError::InvalidGraphQLRequest));
+        assert!(matches!(outcome(&fan_out(5, 4, "user(id: 7)"), &mock), Ok(Some(_))));
+    }
+
+    #[test]
+    fn fragments_that_fan_out_within_the_limit_are_answered() {
+        assert_eq!(answer(&fan_out(5, 4, "id"), &user_mock()), r#"{"data":{"id":"1"}}"#);
+    }
+
+    #[test]
+    fn fragments_nested_and_reused_are_answered() {
+        let query = "query getUser { ...Identity home: address { ...Zip ...City } address { ...Place } ...Identity } \
+            fragment Identity on User { id ...Named } \
+            fragment Named on User { name } \
+            fragment Place on Address { ...City ...Zip } \
+            fragment Zip on Address { zip } \
+            fragment City on Address { city }";
+
+        assert_eq!(
+            answer(query, &user_mock()),
+            r#"{"data":{"home":{"zip":"12345","city":"Anytown"},"address":{"city":"Anytown","zip":"12345"},"id":"1","name":"John"}}"#,
+        );
+    }
+
+    #[test]
+    fn fragments_spread_in_every_element_of_a_long_list_are_answered() {
+        let users: Vec<Value> = (0..1000)
+            .map(|index| json!({ "id": index.to_string(), "name": "John", "address": { "zip": "12345", "city": "Anytown" } }))
+            .collect();
+        let mock = json!({ "query": { "getUsers": { "data": { "users": users } } } });
+        let query = "query getUsers { users { ...Identity address { ...Place } } } \
+            fragment Identity on User { id name } \
+            fragment Place on Address { zip city }";
+        let answer: Value = serde_json::from_str(&answer(query, &mock)).expect("the answer is JSON");
+        let last = json!({ "id": "999", "name": "John", "address": { "zip": "12345", "city": "Anytown" } });
+
+        assert_eq!(answer["data"]["users"].as_array().map(Vec::len), Some(1000));
+        assert_eq!(answer["data"]["users"][999], last);
     }
 
     #[test]
