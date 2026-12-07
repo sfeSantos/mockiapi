@@ -8,7 +8,9 @@ use uuid::Uuid;
 use warp::http::{Method, StatusCode};
 use crate::middlewares::grpc_registry::GrpcRegistry;
 use crate::models::grpc::GrpcMockResponse;
-use crate::models::{AuthData, Endpoint, EndpointKind, Endpoints, MockBody, RateLimit, RegistrationError};
+use crate::models::{
+    AuthData, Endpoint, EndpointKind, Endpoints, GraphQlMock, MockBody, OperationTemplates, RateLimit, RegistrationError,
+};
 use crate::persistence::response_file;
 use crate::routing::Route;
 
@@ -21,6 +23,9 @@ const AMBIGUOUS_RESPONSE: RegistrationError = RegistrationError::Invalid(
 );
 const INVALID_JSON_FILE: RegistrationError =
     RegistrationError::Invalid("the response file must be valid JSON for GraphQL and gRPC endpoints");
+const TEMPLATE_NEEDS_DYNAMIC_VARS: RegistrationError = RegistrationError::Invalid(
+    "a JSON response file is required to turn off dynamic variables: the stored one is not valid JSON without them",
+);
 
 /// The protocol an endpoint is asked to answer, with what only that protocol needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +139,7 @@ impl RegistrationRequest {
         let Some(upload) = self.response else {
             let previous = previous.ok_or(FILE_REQUIRED)?;
             let endpoint = Endpoint {
-                body: kept_body(previous, self.protocol.kind())?,
+                body: kept_body(previous, self.protocol.kind(), self.with_dynamic_vars.unwrap_or(false))?,
                 method,
                 group,
                 file: previous.file.clone(),
@@ -157,9 +162,9 @@ impl RegistrationRequest {
                 (body, Some(GrpcRegistration { service, rpc, response }))
             }
             Protocol::GraphQl => {
-                let document = serde_json::from_slice(&upload).map_err(|_| INVALID_JSON_FILE)?;
+                let mock = graphql_mock(&upload, self.with_dynamic_vars.unwrap_or(false)).ok_or(INVALID_JSON_FILE)?;
 
-                (MockBody::GraphQl(document), None)
+                (MockBody::GraphQl(mock), None)
             }
             // Cloning `Bytes` shares the upload with the copy that is written to disk.
             Protocol::Rest => (MockBody::Raw(upload.clone()), None),
@@ -196,11 +201,30 @@ fn valid_status_code(code: Option<u16>) -> Result<u16, RegistrationError> {
         .map_err(|_| RegistrationError::Invalid("status_code must be between 100 and 999"))
 }
 
+/// Prepares the mock document of a GraphQL endpoint, or returns nothing when it is not JSON.
+///
+/// With dynamic variables the document may have bare placeholders, as in `"id": {{id}}`,
+/// and is kept as templates. Without them it is parsed once and for all.
+fn graphql_mock(document: &[u8], with_dynamic_vars: bool) -> Option<GraphQlMock> {
+    if with_dynamic_vars {
+        return OperationTemplates::parse(document)
+            .map(Box::new)
+            .map(GraphQlMock::Templated);
+    }
+
+    serde_json::from_slice(document)
+        .ok()
+        .map(GraphQlMock::Static)
+}
+
 /// The response an endpoint keeps when it is registered again without one.
 ///
 /// The stored body only fits the kind it was prepared for, and the answers of a gRPC
 /// endpoint live in the registry, so both cases need a new file.
-fn kept_body(previous: &Endpoint, kind: EndpointKind) -> Result<MockBody, RegistrationError> {
+///
+/// A GraphQL mock also only fits the dynamic variables setting it was prepared for, so it
+/// is prepared again when the setting changes.
+fn kept_body(previous: &Endpoint, kind: EndpointKind, with_dynamic_vars: bool) -> Result<MockBody, RegistrationError> {
     if kind == EndpointKind::Grpc {
         return Err(RegistrationError::Invalid("a JSON response file is required for a gRPC mock"));
     }
@@ -211,8 +235,22 @@ fn kept_body(previous: &Endpoint, kind: EndpointKind) -> Result<MockBody, Regist
         ));
     }
 
-    // Cheap for REST: `Bytes` is shared, not copied.
-    Ok(previous.body.clone())
+    match (&previous.body, with_dynamic_vars) {
+        (MockBody::GraphQl(GraphQlMock::Static(document)), true) => {
+            // Serializing a `Value` cannot fail, and what it writes is JSON.
+            let written = serde_json::to_vec(document).unwrap_or_default();
+
+            graphql_mock(&written, true)
+                .map(MockBody::GraphQl)
+                .ok_or(FILE_REQUIRED)
+        }
+        (MockBody::GraphQl(GraphQlMock::Templated(templates)), false) => templates
+            .to_document()
+            .map(|document| MockBody::GraphQl(GraphQlMock::Static(document)))
+            .ok_or(TEMPLATE_NEEDS_DYNAMIC_VARS),
+        // Cheap for REST: `Bytes` is shared, not copied.
+        _ => Ok(previous.body.clone()),
+    }
 }
 
 /// Checks what a request asks for, stores it and returns the id of the registration.
@@ -359,6 +397,69 @@ mod tests {
         assert_eq!(endpoint.rate_limit, Some(RateLimit { requests: 2, window_ms: 500 }));
         assert_eq!(endpoint.with_dynamic_vars, Some(true));
         assert!(endpoint.file.starts_with("uploads/"));
+    }
+
+    fn graphql_request(document: &'static str, with_dynamic_vars: bool) -> RegistrationRequest {
+        RegistrationRequest {
+            protocol: Protocol::GraphQl,
+            with_dynamic_vars: Some(with_dynamic_vars),
+            response: Some(Bytes::from_static(document.as_bytes())),
+            ..request()
+        }
+    }
+
+    /// Registers a document, then registers the endpoint again with no file and the
+    /// other setting for dynamic variables.
+    fn flipped(document: &'static str, with_dynamic_vars: bool) -> Result<MockBody, RegistrationError> {
+        let previous = graphql_request(document, !with_dynamic_vars)
+            .validate(None, Path::new("uploads"))
+            .unwrap()
+            .endpoint;
+
+        RegistrationRequest { response: None, ..graphql_request(document, with_dynamic_vars) }
+            .validate(Some(&previous), Path::new("uploads"))
+            .map(|registration| registration.endpoint.body)
+    }
+
+    #[test]
+    fn graphql_document_with_a_bare_placeholder_needs_dynamic_variables() {
+        let document = r#"{ "query": { "getUser": { "data": { "id": {{id}} } } } }"#;
+
+        assert!(reason(graphql_request(document, false)).contains("valid JSON"));
+        assert!(matches!(
+            graphql_request(document, true).validate(None, Path::new("uploads")).unwrap().endpoint.body,
+            MockBody::GraphQl(GraphQlMock::Templated(_))
+        ));
+        assert!(reason(graphql_request("{ not json", true)).contains("valid JSON"));
+    }
+
+    #[test]
+    fn turning_dynamic_variables_on_without_a_file_makes_templates_of_the_document() {
+        let body = flipped(r#"{ "query": { "getUser": { "data": { "name": "{{name}}" } } } }"#, true).unwrap();
+
+        let MockBody::GraphQl(GraphQlMock::Templated(templates)) = body else {
+            panic!("the mock is kept as templates");
+        };
+
+        assert_eq!(templates.section("query").unwrap()["getUser"].as_deref(), Some(r#"{"name":"{{name}}"}"#));
+    }
+
+    #[test]
+    fn turning_dynamic_variables_off_without_a_file_parses_the_templates() {
+        let body = flipped(r#"{ "query": { "getUser": { "data": { "name": "{{name}}" } } } }"#, false).unwrap();
+
+        let MockBody::GraphQl(GraphQlMock::Static(document)) = body else {
+            panic!("the mock is kept parsed");
+        };
+
+        assert_eq!(document["query"]["getUser"]["data"]["name"], "{{name}}");
+    }
+
+    #[test]
+    fn turning_dynamic_variables_off_needs_a_file_when_a_template_is_not_json() {
+        let refused = flipped(r#"{ "query": { "getUser": { "data": { "id": {{id}} } } } }"#, false).unwrap_err();
+
+        assert!(refused.reason().contains("a JSON response file is required"));
     }
 
     #[test]

@@ -3,9 +3,8 @@ use std::fmt;
 use std::str::FromStr;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 use warp::http::{Method, StatusCode};
-use crate::models::AuthData;
+use crate::models::{AuthData, GraphQlMock};
 
 /// Protocol an endpoint was registered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +23,8 @@ pub enum EndpointKind {
 pub enum MockBody {
     /// REST: the uploaded file, sent as it is or used as a template for dynamic variables.
     Raw(Bytes),
-    /// GraphQL: the uploaded mock document, already parsed.
-    GraphQl(Value),
+    /// GraphQL: the uploaded mock document, parsed or kept as templates to fill.
+    GraphQl(GraphQlMock),
     /// gRPC: the answers live in the gRPC registry, keyed by service and method. The two
     /// names are kept here so the mock can be registered again after a restart.
     Grpc { service: String, rpc: String },

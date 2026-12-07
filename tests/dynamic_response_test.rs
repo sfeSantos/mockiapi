@@ -8,7 +8,7 @@ use warp::test::request;
 use warp::{Filter, Rejection, Reply};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::grpc::GrpcMockResponse;
-use mockiapi::models::{AuthData, Endpoint, Endpoints, MockBody, RateLimit};
+use mockiapi::models::{AuthData, Endpoint, Endpoints, GraphQlMock, MockBody, OperationTemplates, RateLimit};
 use mockiapi::routes::mock_routes;
 
 const BASIC_USER_PASS: &str = "Basic dXNlcjpwYXNz"; // user:pass
@@ -46,7 +46,7 @@ fn rest_post_endpoint(file: &str) -> Endpoint {
 fn graphql_endpoint(file: &str) -> Endpoint {
     let document = serde_json::from_slice(&file_content(file)).expect("fixture is not valid JSON");
 
-    endpoint(MockBody::GraphQl(document), "POST")
+    endpoint(MockBody::GraphQl(GraphQlMock::Static(document)), "POST")
 }
 
 fn grpc_endpoint() -> Endpoint {
@@ -538,4 +538,66 @@ async fn test_rate_limit_counts_only_the_requests_of_its_own_registration() {
     assert_eq!(first_post.status(), StatusCode::CREATED);
     assert_eq!(second_post.status(), StatusCode::CREATED);
     assert_eq!(second_get.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+fn templated_graphql_endpoint(document: &str) -> Endpoint {
+    let templates = OperationTemplates::parse(document.as_bytes()).expect("the document is not a template");
+    let body = MockBody::GraphQl(GraphQlMock::Templated(Box::new(templates)));
+
+    Endpoint { with_dynamic_vars: Some(true), ..endpoint(body, "POST") }
+}
+
+const CREATE_USER_TEMPLATE: &str =
+    r#"{ "mutation": { "createUser": { "data": { "createUser": { "id": {{id}}, "name": "{{name}}", "role": "user" } } } } }"#;
+
+#[tokio::test]
+async fn test_graphql_endpoint_fills_its_mock_from_the_arguments_and_the_variables() {
+    let filter = routes(vec![("/api/graphql", templated_graphql_endpoint(CREATE_USER_TEMPLATE))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({
+            "query": "mutation createUser($name: String!) { createUser(id: 7, name: $name) { id name } }",
+            "variables": { "name": "Ana" },
+        }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.body(), r#"{"data":{"createUser":{"id":7,"name":"Ana"}}}"#);
+}
+
+#[tokio::test]
+async fn test_graphql_endpoint_answers_500_when_the_filled_mock_is_not_json() {
+    let filter = routes(vec![("/api/graphql", templated_graphql_endpoint(CREATE_USER_TEMPLATE))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({ "query": "mutation createUser { createUser(name: \"Ana\") { id name } }" }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.body(), "The mock is not valid JSON once its placeholders are filled\n");
+}
+
+#[tokio::test]
+async fn test_graphql_endpoint_without_dynamic_variables_answers_the_mock_as_it_is() {
+    let document = json!({ "mutation": { "createUser": { "data": { "createUser": { "id": "{{id}}", "name": "{{name}}" } } } } });
+    let filter = routes(vec![("/api/graphql", endpoint(MockBody::GraphQl(GraphQlMock::Static(document)), "POST"))]);
+
+    let res = request()
+        .method("POST")
+        .path("/api/graphql")
+        .json(&json!({
+            "query": "mutation createUser($name: String!) { createUser(id: 7, name: $name) { id name } }",
+            "variables": { "name": "Ana" },
+        }))
+        .reply(&filter)
+        .await;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.body(), r#"{"data":{"createUser":{"id":"{{id}}","name":"{{name}}"}}}"#);
 }
