@@ -10,13 +10,14 @@ use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::persistence;
 use mockiapi::models::Endpoints;
-use mockiapi::routes::{admin_routes, dashboard_routes, mock_routes, websocket_routes};
+use mockiapi::request_log::RequestLog;
+use mockiapi::routes::{admin_routes, dashboard_routes, log_routes, mock_routes, websocket_routes};
 
 #[tokio::main]
 async fn main() {
-    let (port, mocks_file, data_dir, persist, body_limit) = match config::parse(std::env::args().skip(1), Environment::read()) {
-        Ok(Command::Serve { port, mocks, data_dir, persist, body_limit }) => {
-            (port, mocks, data_dir, persist, body_limit)
+    let (port, mocks_file, data_dir, persist, body_limit, request_log) = match config::parse(std::env::args().skip(1), Environment::read()) {
+        Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log }) => {
+            (port, mocks, data_dir, persist, body_limit, request_log)
         }
         Ok(Command::Help) => {
             println!("{USAGE}");
@@ -44,11 +45,13 @@ async fn main() {
         endpoints.save().await;
     }
 
+    let log = RequestLog::new(request_log);
     let routes = admin_routes(endpoints.clone(), Arc::clone(&registry))
+        .or(log_routes(log.clone()))
         .or(dashboard_routes())
         // Before the mocks, which answer everything: an upgrade has to be seen first.
-        .or(websocket_routes(endpoints.clone()))
-        .or(mock_routes(endpoints, registry, body_limit))
+        .or(websocket_routes(endpoints.clone(), log.clone()))
+        .or(mock_routes(endpoints, registry, body_limit, log))
         .with(warp::cors().allow_any_origin())
         .with(access_log());
 

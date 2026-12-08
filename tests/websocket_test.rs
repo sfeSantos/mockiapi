@@ -17,6 +17,7 @@ use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::models::{AuthData, Endpoint, Endpoints, MockBody, WebSocketScript};
 use mockiapi::persistence::{self, ENDPOINTS_FILE};
+use mockiapi::request_log::RequestLog;
 use mockiapi::routes::{admin_routes, mock_routes, websocket_routes};
 
 const BOUNDARY: &str = "mockiapi-test-boundary";
@@ -44,8 +45,8 @@ fn routes(endpoints: &Endpoints) -> impl Filter<Extract = (impl Reply,), Error =
     let registry = Arc::new(GrpcRegistry::new());
 
     admin_routes(endpoints.clone(), Arc::clone(&registry))
-        .or(websocket_routes(endpoints.clone()))
-        .or(mock_routes(endpoints.clone(), registry, DEFAULT_BODY_LIMIT))
+        .or(websocket_routes(endpoints.clone(), RequestLog::off()))
+        .or(mock_routes(endpoints.clone(), registry, DEFAULT_BODY_LIMIT, RequestLog::off()))
 }
 
 fn endpoint(body: MockBody) -> Endpoint {
