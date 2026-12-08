@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
-use warp::http::header::AUTHORIZATION;
-use warp::http::Method;
+use std::time::{Duration, Instant};
+use bytes::Bytes;
+use warp::http::header::{HeaderMap, AUTHORIZATION};
+use warp::http::{Method, StatusCode};
 use warp::path::FullPath;
 use warp::reply::Response;
 use warp::ws::Ws;
@@ -13,24 +14,29 @@ use crate::handlers::websocket::{run, Session};
 use crate::middlewares::authentication::Credentials;
 use crate::middlewares::dynamic_vars::Variables;
 use crate::models::{Endpoints, MockError, WebSocketScript};
-use crate::routes::{raw_query, with};
+use crate::request_log::{Answered, Exchange, RequestLog, ACCESS_TOKEN};
+use crate::routes::{raw_query, request_headers, with};
 use crate::routing::{Connections, Route};
-
-/// The query parameter a client that cannot set headers, such as a browser, sends its
-/// bearer token in.
-const ACCESS_TOKEN: &str = "access_token";
 
 /// Answers an upgrade request for a path a WebSocket endpoint is registered on.
 ///
 /// Any other request is rejected, so it moves on to the mocks. That includes an upgrade
 /// request for a path no WebSocket endpoint answers, which gets what it got before there
 /// were any. A request that is not an upgrade is turned away on its headers alone.
-pub fn websocket_routes(endpoints: Endpoints) -> impl Filter<Extract = (Response,), Error = Rejection> + Clone {
+///
+/// An upgrade it answers is written to `log`, unless the log is off. The messages of the
+/// connection are not.
+pub fn websocket_routes(
+    endpoints: Endpoints,
+    log: RequestLog,
+) -> impl Filter<Extract = (Response,), Error = Rejection> + Clone {
     warp::ws()
         .and(warp::path::full())
         .and(raw_query())
         .and(warp::header::optional::<String>(AUTHORIZATION.as_str()))
+        .and(request_headers(log.is_on()))
         .and(with(endpoints))
+        .and(with(log))
         .and_then(upgrade)
 }
 
@@ -39,8 +45,11 @@ async fn upgrade(
     path: FullPath,
     query: String,
     auth_header: Option<String>,
+    headers: Option<HeaderMap>,
     endpoints: Endpoints,
+    log: RequestLog,
 ) -> Result<Response, Rejection> {
+    let started = Instant::now();
     let Ok(route) = endpoints.find(path.as_str(), &query, &Method::GET) else {
         return Err(warp::reject::not_found());
     };
@@ -49,7 +58,29 @@ async fn upgrade(
         return Err(warp::reject::not_found());
     };
 
-    Ok(match admit(&route, script, connections, path.as_str(), &query, auth_header.as_deref()) {
+    let admitted = admit(&route, script, connections, path.as_str(), &query, auth_header.as_deref());
+
+    if let Some(headers) = headers {
+        let (status, response_body) = match &admitted {
+            Ok(_) => (StatusCode::SWITCHING_PROTOCOLS, Bytes::new()),
+            Err(refusal) => (refusal.status(), Bytes::from_static(refusal.message().as_bytes())),
+        };
+
+        log.record(Exchange {
+            method: Method::GET,
+            path: path.as_str().to_string(),
+            query,
+            headers,
+            request_body: Bytes::new(),
+            status,
+            content_type: None,
+            response_body,
+            elapsed: started.elapsed(),
+            endpoint: Some(Answered { id: route.id, kind: route.endpoint.body.kind() }),
+        });
+    }
+
+    Ok(match admitted {
         Ok(session) => ws.on_upgrade(move |socket| run(socket, session)).into_response(),
         Err(refusal) => Reply::into_response(refusal.into_response()),
     })

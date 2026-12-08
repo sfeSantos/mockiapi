@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use crate::request_log::{DEFAULT_CAPACITY, MAX_CAPACITY};
 
 pub const DEFAULT_PORT: u16 = 3001;
 
@@ -11,6 +12,10 @@ pub const DEFAULT_BODY_LIMIT: u64 = 10 * 1024 * 1024;
 
 /// Name of the environment variable that sets that limit when `--body-limit` is not given.
 pub const BODY_LIMIT_VARIABLE: &str = "BODY_LIMIT";
+
+/// Name of the environment variable that sets how many requests the log keeps when
+/// `--request-log` is not given.
+pub const REQUEST_LOG_VARIABLE: &str = "REQUEST_LOG";
 
 /// Name of the environment variable that names the mocks file when `--mocks` is not given.
 pub const MOCKS_VARIABLE: &str = "MOCKS";
@@ -27,7 +32,7 @@ pub const NO_PERSIST_VARIABLE: &str = "NO_PERSIST";
 
 pub const USAGE: &str = "\
 Usage: mockiapi [--port <PORT>] [--body-limit <BYTES>] [--mocks <FILE>] [--data-dir <DIR>]
-                [--no-persist]
+                [--no-persist] [--request-log <COUNT>]
 
 Options:
   -p, --port <PORT>         Port to listen on. Defaults to the PORT environment variable, then
@@ -43,6 +48,9 @@ Options:
       --no-persist          Start empty and keep endpoints in memory only. The endpoints saved
                             by an earlier run are neither loaded nor changed. Also set by
                             NO_PERSIST=true.
+      --request-log <COUNT> How many of the last requests to the mocks the dashboard can show,
+                            up to 10000. 0 keeps none. Defaults to the REQUEST_LOG environment
+                            variable, then 200.
   -h, --help                Print this help.";
 
 /// What the command line asked for.
@@ -58,6 +66,8 @@ pub enum Command {
         persist: bool,
         /// The largest body a mock request may carry, in bytes.
         body_limit: u64,
+        /// How many of the last requests to the mocks are kept. Zero keeps none.
+        request_log: usize,
     },
     Help,
 }
@@ -67,6 +77,7 @@ pub enum Command {
 pub struct Environment {
     pub port: Option<String>,
     pub body_limit: Option<String>,
+    pub request_log: Option<String>,
     pub mocks: Option<String>,
     pub data_dir: Option<String>,
     pub no_persist: Option<String>,
@@ -77,6 +88,7 @@ impl Environment {
         Self {
             port: std::env::var(PORT_VARIABLE).ok(),
             body_limit: std::env::var(BODY_LIMIT_VARIABLE).ok(),
+            request_log: std::env::var(REQUEST_LOG_VARIABLE).ok(),
             mocks: std::env::var(MOCKS_VARIABLE).ok(),
             data_dir: std::env::var(DATA_DIR_VARIABLE).ok(),
             no_persist: std::env::var(NO_PERSIST_VARIABLE).ok(),
@@ -95,6 +107,10 @@ pub enum ConfigError {
     InvalidBodyLimit(String),
     /// `--body-limit` came last, with nothing after it.
     MissingBodyLimitValue,
+    /// The value given for the request log is not a number of requests it can keep.
+    InvalidRequestLog(String),
+    /// `--request-log` came last, with nothing after it.
+    MissingRequestLogValue,
     /// `--mocks` came last, with nothing after it.
     MissingMocksValue,
     /// `--data-dir` came last, with nothing after it.
@@ -116,6 +132,12 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::MissingBodyLimitValue => {
                 write!(formatter, "--body-limit needs a number of bytes, for example --body-limit 1048576")
+            }
+            ConfigError::InvalidRequestLog(value) => {
+                write!(formatter, "'{value}' is not a size for the request log: use a number from 0 to {MAX_CAPACITY}")
+            }
+            ConfigError::MissingRequestLogValue => {
+                write!(formatter, "--request-log needs a number of requests, for example --request-log 500")
             }
             ConfigError::MissingMocksValue => {
                 write!(formatter, "--mocks needs a file, for example --mocks mocks.yaml")
@@ -140,6 +162,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
     let mut arguments = arguments.into_iter();
     let mut requested_port = None;
     let mut requested_body_limit = None;
+    let mut requested_request_log = None;
     let mut requested_mocks = None;
     let mut requested_data_dir = None;
     let mut no_persist = false;
@@ -153,6 +176,9 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
             "--body-limit" => {
                 requested_body_limit = Some(arguments.next().ok_or(ConfigError::MissingBodyLimitValue)?);
             }
+            "--request-log" => {
+                requested_request_log = Some(arguments.next().ok_or(ConfigError::MissingRequestLogValue)?);
+            }
             "-m" | "--mocks" => {
                 requested_mocks = Some(arguments.next().ok_or(ConfigError::MissingMocksValue)?);
             }
@@ -165,6 +191,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
                     requested_port = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--body-limit=") {
                     requested_body_limit = Some(value.to_string());
+                } else if let Some(value) = other.strip_prefix("--request-log=") {
+                    requested_request_log = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--mocks=") {
                     requested_mocks = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--data-dir=") {
@@ -186,6 +214,11 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .map(|value| parse_body_limit(&value))
         .transpose()?
         .unwrap_or(DEFAULT_BODY_LIMIT);
+    let request_log = requested_request_log
+        .or(environment.request_log.filter(|value| !value.trim().is_empty()))
+        .map(|value| parse_request_log(&value))
+        .transpose()?
+        .unwrap_or(DEFAULT_CAPACITY);
     let mocks = requested_mocks
         .or(environment.mocks)
         .filter(|value| !value.trim().is_empty())
@@ -197,7 +230,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
     let persist = !(no_persist || parse_no_persist(environment.no_persist.as_deref().unwrap_or_default())?);
 
-    Ok(Command::Serve { port, mocks, data_dir, persist, body_limit })
+    Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log })
 }
 
 /// Reads the variable that stands for `--no-persist`. Empty counts as not set.
@@ -215,6 +248,16 @@ fn parse_body_limit(value: &str) -> Result<u64, ConfigError> {
         .trim()
         .parse::<u64>()
         .map_err(|_| ConfigError::InvalidBodyLimit(value.to_string()))
+}
+
+/// Reads how many requests the log keeps. Zero is a size too: it turns the log off.
+fn parse_request_log(value: &str) -> Result<usize, ConfigError> {
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|count| *count <= MAX_CAPACITY)
+        .ok_or_else(|| ConfigError::InvalidRequestLog(value.to_string()))
 }
 
 fn parse_port(value: &str) -> Result<u16, ConfigError> {
@@ -276,6 +319,7 @@ mod tests {
             data_dir: PathBuf::from(data_dir),
             persist,
             body_limit: DEFAULT_BODY_LIMIT,
+            request_log: DEFAULT_CAPACITY,
         })
     }
 
@@ -299,6 +343,7 @@ mod tests {
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             persist: true,
             body_limit,
+            request_log: DEFAULT_CAPACITY,
         })
     }
 
@@ -356,6 +401,66 @@ mod tests {
     #[test]
     fn refuses_a_body_limit_argument_without_a_value() {
         assert_eq!(parsed_for_body_limit(&["--body-limit"], None), Err(ConfigError::MissingBodyLimitValue));
+    }
+
+    /// The command line and the variable of the request log.
+    fn parsed_for_request_log(arguments: &[&str], request_log_variable: Option<&str>) -> Result<Command, ConfigError> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.to_string());
+        let environment = Environment {
+            request_log: request_log_variable.map(str::to_string),
+            ..Environment::default()
+        };
+
+        parse(arguments, environment)
+    }
+
+    fn serve_keeping(request_log: usize) -> Result<Command, ConfigError> {
+        Ok(Command::Serve {
+            port: DEFAULT_PORT,
+            mocks: None,
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            persist: true,
+            body_limit: DEFAULT_BODY_LIMIT,
+            request_log,
+        })
+    }
+
+    #[test]
+    fn keeps_the_last_two_hundred_requests_when_nothing_is_given() {
+        assert_eq!(DEFAULT_CAPACITY, 200);
+        assert_eq!(parsed_for_request_log(&[], None), serve_keeping(DEFAULT_CAPACITY));
+        assert_eq!(parsed_for_request_log(&[], Some("  ")), serve_keeping(DEFAULT_CAPACITY));
+    }
+
+    #[test]
+    fn reads_the_request_log_size_from_the_argument_in_every_spelling() {
+        assert_eq!(parsed_for_request_log(&["--request-log", "500"], None), serve_keeping(500));
+        assert_eq!(parsed_for_request_log(&["--request-log=500"], None), serve_keeping(500));
+        assert_eq!(parsed_for_request_log(&["--request-log", "0"], None), serve_keeping(0));
+        assert_eq!(parsed_for_request_log(&["--request-log", "10000"], None), serve_keeping(MAX_CAPACITY));
+    }
+
+    #[test]
+    fn reads_the_request_log_size_from_the_variable_and_the_argument_wins() {
+        assert_eq!(parsed_for_request_log(&[], Some("50")), serve_keeping(50));
+        assert_eq!(parsed_for_request_log(&["--request-log", "0"], Some("50")), serve_keeping(0));
+        assert_eq!(parsed_for_request_log(&["--request-log", "10"], Some("many")), serve_keeping(10));
+    }
+
+    #[test]
+    fn refuses_a_request_log_size_it_cannot_keep() {
+        for value in ["abc", "-1", "1.5", "10001", ""] {
+            assert_eq!(
+                parsed_for_request_log(&["--request-log", value], None),
+                Err(ConfigError::InvalidRequestLog(value.to_string())),
+                "{value}"
+            );
+        }
+
+        assert_eq!(parsed_for_request_log(&[], Some("many")), Err(ConfigError::InvalidRequestLog("many".to_string())));
+        assert_eq!(parsed_for_request_log(&["--request-log"], None), Err(ConfigError::MissingRequestLogValue));
     }
 
     #[test]

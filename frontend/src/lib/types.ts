@@ -46,6 +46,41 @@ export interface ImportResult {
     warnings: string[];
 }
 
+/** A body as the request log keeps it: its size, and its beginning when it is text. */
+export interface LoggedBody {
+    size: number;
+    /** Whether the body was longer than what the log keeps of one. */
+    truncated: boolean;
+    /** `null` for a body that is not text. */
+    text: string | null;
+}
+
+/** One request a mock answered, as `GET /logs` describes it. */
+export interface RequestEntry {
+    id: number;
+    /** When the answer was ready, in milliseconds since the Unix epoch. */
+    time: number;
+    method: string;
+    path: string;
+    query: string;
+    status: number;
+    durationMicros: number;
+    /** The endpoint that answered. `null` when the request reached none. */
+    endpoint: { id: number; type: EndpointKind } | null;
+    request: { headers: Record<string, string>; body: LoggedBody };
+    response: { contentType: string | null; body: LoggedBody };
+}
+
+/** What `GET /logs` answers. */
+export interface RequestListing {
+    /** How many requests the server keeps. Zero means the log is off. */
+    capacity: number;
+    /** The id of the newest entry the server ever took. */
+    lastId: number;
+    /** Newest first. */
+    entries: RequestEntry[];
+}
+
 export type NoticeKind = 'success' | 'error';
 
 export interface Notice {

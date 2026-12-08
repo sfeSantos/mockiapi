@@ -9,6 +9,7 @@ use mockiapi::config::DEFAULT_BODY_LIMIT;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks::{self, Loaded, MocksError, Syntax};
 use mockiapi::models::Endpoints;
+use mockiapi::request_log::RequestLog;
 use mockiapi::routes::{admin_routes, mock_routes};
 
 const FIXTURES: &str = "tests/fixtures/mocks";
@@ -31,7 +32,7 @@ impl Server {
 
     fn routes(&self) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static {
         admin_routes(self.endpoints.clone(), Arc::clone(&self.registry))
-            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT))
+            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT, RequestLog::off()))
     }
 
     async fn call(&self, method: &str, path: &str) -> (StatusCode, String) {
