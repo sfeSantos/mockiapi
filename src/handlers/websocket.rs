@@ -4,7 +4,7 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::time::{interval_at, sleep, Instant, MissedTickBehavior};
+use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use warp::ws::{Message, WebSocket};
 use crate::middlewares::dynamic_vars::{replace_variables, Variables};
 use crate::models::websocket::WebSocketScript;
@@ -13,6 +13,8 @@ use crate::routing::Connection;
 /// The close code of a connection that ended because its work is done.
 const NORMAL_CLOSURE: u16 = 1000;
 const ENDPOINT_GONE: &str = "the endpoint was deleted or registered again";
+/// How long a client has to answer the close frame before the connection is dropped.
+const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Everything one connection needs. It owns all of it, so the registration it came from
 /// can leave the store while the connection is still open.
@@ -43,7 +45,13 @@ pub async fn run(socket: WebSocket, session: Session) {
 
     if endpoint_gone {
         // The client may be gone already, which leaves nobody to tell.
-        let _ = outgoing.send(Message::close_with(NORMAL_CLOSURE, ENDPOINT_GONE)).await;
+        let sent = outgoing.send(Message::close_with(NORMAL_CLOSURE, ENDPOINT_GONE)).await;
+
+        if sent.is_ok() {
+            // Dropping the socket before the client answers resets the connection on
+            // some systems, and the client then sees an error where a close was due.
+            let _ = timeout(CLOSE_PATIENCE, client_left(&mut incoming)).await;
+        }
     }
 
     // Flushes what is still queued, such as the answer to a close the client sent.
