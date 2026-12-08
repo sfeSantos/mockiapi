@@ -8,6 +8,8 @@
         formatJson,
         GRAPHQL_PATH,
         GRPC_PATH,
+        hasOwnPath,
+        SAMPLE_SCRIPT,
         toFormData,
     } from './registration';
     import type { ResponseSource } from './registration';
@@ -61,17 +63,21 @@
         }
     }
 
+    const isWebSocket = $derived(kind === 'WebSocket');
+    const ownPath = $derived(hasOwnPath(kind));
     const fixedPath = $derived(kind === 'GraphQL' ? GRAPHQL_PATH : GRPC_PATH);
-    const title = $derived(kind === 'REST' ? draft.path || 'New endpoint' : fixedPath);
+    const title = $derived(ownPath ? draft.path || 'New endpoint' : fixedPath);
     const fileIsOptional = $derived(canKeepResponse(kind, editing));
     const groups = $derived(groupsOf(endpoints));
-    const siblings = $derived(kind === 'REST' ? siblingsOf(endpoints, draft.path, editingId) : []);
-    /** Methods ticked here that another endpoint of the path already answers: saving replaces that one. */
+    const siblings = $derived(ownPath ? siblingsOf(endpoints, draft.path, editingId) : []);
+    /** The methods this endpoint will answer. A WebSocket connection always starts as a GET. */
+    const answered = $derived(HTTP_METHODS.filter((method) => (isWebSocket ? method === 'GET' : draft.methods[method])));
+    /** Methods answered here that another endpoint of the path already answers: saving replaces that one. */
     const replacedMethods = $derived(
-        HTTP_METHODS.filter(
-            (method) => draft.methods[method] && siblings.some((sibling) => sibling.method.includes(method)),
-        ),
+        answered.filter((method) => siblings.some((sibling) => sibling.method.includes(method))),
     );
+    /** What the response step calls its content. */
+    const content = $derived(isWebSocket ? 'script' : 'response');
 
     function selectFile(event: Event & { currentTarget: HTMLInputElement }) {
         draft.file = event.currentTarget.files?.[0] ?? null;
@@ -86,11 +92,15 @@
         }
     }
 
+    function useSampleScript() {
+        draft.responseText = SAMPLE_SCRIPT;
+    }
+
     function format() {
         try {
             draft.responseText = formatJson(draft.responseText);
         } catch (error) {
-            oninvalid(error instanceof Error ? error.message : 'The response could not be formatted');
+            oninvalid(error instanceof Error ? error.message : `The ${content} could not be formatted`);
         }
     }
 
@@ -163,7 +173,7 @@
             </header>
 
             <div class="step-fields route-fields">
-                {#if kind === 'REST'}
+                {#if ownPath}
                     <div class="form-group">
                         <label for="path">Path</label>
                         <input
@@ -172,12 +182,15 @@
                             class="code"
                             bind:value={draft.path}
                             readonly={editing}
-                            placeholder="/api/example"
+                            placeholder={isWebSocket ? '/ws/prices' : '/api/example'}
                         />
                         {#if editing}
                             <small>To answer on another path, register a new endpoint.</small>
                         {:else}
-                            <small>Use {'{name}'} for a segment that matches any value, as in /api/users/{'{id}'}.</small>
+                            <small>
+                                Use {'{name}'} for a segment that matches any value, as in
+                                {isWebSocket ? '/ws/rooms/{room}' : '/api/users/{id}'}.
+                            </small>
                         {/if}
                     </div>
                 {:else if kind === 'gRPC'}
@@ -219,15 +232,22 @@
                                 </label>
                             {/each}
                         </div>
+                    </div>
+                {:else if isWebSocket}
+                    <small class="wide">
+                        Clients open a WebSocket on this path. The connection starts as a GET, so it takes the place of
+                        an endpoint that answers GET here.
+                    </small>
+                {/if}
 
-                        {#if siblings.length > 0}
-                            <p class="path-note">
-                                Also on this path:
-                                {#each siblings as sibling, index}
-                                    {#if index > 0}, {/if}<strong>{sibling.method.join(', ')}</strong> ({statusOf(sibling)})
-                                {/each}. Each one has its own response.
-                            </p>
-                        {/if}
+                {#if ownPath && siblings.length > 0}
+                    <div class="wide">
+                        <p class="path-note">
+                            Also on this path:
+                            {#each siblings as sibling, index}
+                                {#if index > 0}, {/if}<strong>{sibling.method.join(', ')}</strong> ({statusOf(sibling)})
+                            {/each}. Each one has its own response.
+                        </p>
 
                         {#if replacedMethods.length > 0}
                             <p class="path-note path-warning">
@@ -239,7 +259,7 @@
                     <small class="wide">
                         Every gRPC mock answers POST {GRPC_PATH}. Fill in a service and a method to add one or replace it.
                     </small>
-                {:else}
+                {:else if kind === 'GraphQL'}
                     <small class="wide">A GraphQL endpoint always answers POST {GRAPHQL_PATH}.</small>
                 {/if}
             </div>
@@ -247,10 +267,15 @@
 
         <section class="step step-response" aria-labelledby="step-response">
             <header>
-                <h2 id="step-response">Response</h2>
-                <p>What callers get back, as JSON.</p>
+                {#if isWebSocket}
+                    <h2 id="step-response">Script</h2>
+                    <p>What every client is sent, and when, as JSON.</p>
+                {:else}
+                    <h2 id="step-response">Response</h2>
+                    <p>What callers get back, as JSON.</p>
+                {/if}
 
-                <div class="segmented" role="group" aria-label="Response source">
+                <div class="segmented" role="group" aria-label={isWebSocket ? 'Script source' : 'Response source'}>
                     {#each RESPONSE_SOURCES as { source, label }}
                         <button
                             type="button"
@@ -288,22 +313,29 @@
                         rows="9"
                         spellcheck="false"
                         bind:value={draft.responseText}
-                        placeholder={'{ "message": "Hello, world!" }'}
+                        placeholder={isWebSocket ? SAMPLE_SCRIPT : '{ "message": "Hello, world!" }'}
                     ></textarea>
                     <div class="response-footer">
                         <small>
-                            {#if storedText !== null}
+                            {#if storedText !== null && isWebSocket}
+                                This is the script the endpoint plays now. Saving closes the connections that are open.
+                            {:else if storedText !== null}
                                 This is what the endpoint answers now. Change it and save.
                             {:else if fileIsOptional}
-                                Leave it empty to keep the current response.
+                                Leave it empty to keep the current {content}.
+                            {:else if isWebSocket}
+                                onConnect is sent at once, periodic one message per interval. Every field is optional.
                             {:else}
                                 Type or paste the response.
                             {/if}
                         </small>
+                        {#if isWebSocket && draft.responseText.trim() === ''}
+                            <button class="btn-secondary" type="button" onclick={useSampleScript}>Use an example</button>
+                        {/if}
                         <button class="btn-secondary" type="button" onclick={format}>Format</button>
                     </div>
                 {:else if fileIsOptional}
-                    <small>Leave it empty to keep the current response.</small>
+                    <small>Leave it empty to keep the current {content}.</small>
                 {/if}
             </div>
         </section>
@@ -311,31 +343,49 @@
         <section class="step" aria-labelledby="step-behaviour">
             <header>
                 <h2 id="step-behaviour">Behaviour</h2>
-                <p>Optional. Simulate errors, slow answers and limits.</p>
+                {#if isWebSocket}
+                    <p>Optional. Make the endpoint slow to start.</p>
+                {:else}
+                    <p>Optional. Simulate errors, slow answers and limits.</p>
+                {/if}
             </header>
 
             <div class="step-fields">
-                <div class="form-group">
-                    <label for="status">Status Code</label>
-                    <input type="number" id="status" bind:value={draft.statusCode} placeholder="200" />
-                </div>
+                {#if !isWebSocket}
+                    <div class="form-group">
+                        <label for="status">Status Code</label>
+                        <input type="number" id="status" bind:value={draft.statusCode} placeholder="200" />
+                    </div>
+                {/if}
 
                 <div class="form-group">
                     <label for="delay">Delay (ms)</label>
                     <input type="number" id="delay" bind:value={draft.delay} placeholder="0" />
+                    {#if isWebSocket}
+                        <small>Waited once, before the first message</small>
+                    {/if}
                 </div>
 
-                <div class="form-group">
-                    <label for="limit">Rate Limit</label>
-                    <input type="text" id="limit" bind:value={draft.rateLimit} placeholder="10/1000" />
-                    <small>Requests / window in ms</small>
-                </div>
+                {#if !isWebSocket}
+                    <div class="form-group">
+                        <label for="limit">Rate Limit</label>
+                        <input type="text" id="limit" bind:value={draft.rateLimit} placeholder="10/1000" />
+                        <small>Requests / window in ms</small>
+                    </div>
+                {/if}
 
                 {#if kind !== 'gRPC'}
                     <div class="form-group wide">
                         <label class="check">
                             <input type="checkbox" id="with-dynamic-vars" bind:checked={draft.dynamicVars} />
-                            <span>Replace {'{{name}}'} placeholders in the response with values from the request</span>
+                            {#if isWebSocket}
+                                <span>
+                                    Replace {'{{name}}'} placeholders in the messages with values from the path and
+                                    query of the connection
+                                </span>
+                            {:else}
+                                <span>Replace {'{{name}}'} placeholders in the response with values from the request</span>
+                            {/if}
                         </label>
                     </div>
                 {/if}
@@ -371,6 +421,12 @@
                     <div class="form-group wide">
                         <label for="token">Token Data (JSON)</label>
                         <textarea id="token" class="code" rows="3" bind:value={draft.tokenData}></textarea>
+                        {#if isWebSocket}
+                            <small>
+                                A client that cannot set headers, such as a browser, may send the token as
+                                ?access_token= in the address.
+                            </small>
+                        {/if}
                     </div>
                 {/if}
             </div>

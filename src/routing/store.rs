@@ -9,6 +9,7 @@ use crate::middlewares::rate_limit::RateLimiter;
 use crate::models::Endpoint;
 use crate::config::DEFAULT_DATA_DIR;
 use crate::persistence::{self, EndpointsFile, ENDPOINTS_FILE};
+use crate::routing::connections::Connections;
 use crate::routing::pattern::{split_path_and_query, RoutePattern};
 
 /// A registered endpoint together with the pattern requests are matched against.
@@ -24,6 +25,8 @@ pub struct Route {
     pub credentials: Option<Credentials>,
     /// Present when the endpoint was registered with a rate limit.
     pub limiter: Option<RateLimiter>,
+    /// Present for a WebSocket endpoint: the clients it holds and the limit on them.
+    pub connections: Option<Connections>,
 }
 
 impl Route {
@@ -103,7 +106,9 @@ impl EndpointStore {
         let credentials = endpoint.authentication
             .as_ref()
             .map(Credentials::from);
-        let route = Arc::new(Route { id, path, pattern, endpoint, credentials, limiter });
+        let connections = endpoint.websocket_script()
+            .map(|script| Connections::new(script.max_connections));
+        let route = Arc::new(Route { id, path, pattern, endpoint, credentials, limiter, connections });
 
         let candidates = if route.pattern.has_literal_path() {
             let (literal_path, _) = split_path_and_query(&route.path);
@@ -122,8 +127,14 @@ impl EndpointStore {
         Inserted { id, replaced }
     }
 
+    /// Takes a registration out. The clients a WebSocket endpoint holds are told to leave,
+    /// here and nowhere else: a registration that is replaced is removed first.
     pub fn remove(&mut self, id: u64) -> Option<Arc<Route>> {
         let removed = self.routes.remove(&id)?;
+
+        if let Some(connections) = &removed.connections {
+            connections.close();
+        }
 
         if removed.pattern.has_literal_path() {
             let (literal_path, _) = split_path_and_query(&removed.path);
@@ -390,11 +401,21 @@ impl Serialize for EndpointStore {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use crate::models::MockBody;
+    use crate::models::{MockBody, WebSocketScript};
 
     fn endpoint(file: &str, methods: &[&str]) -> Endpoint {
+        endpoint_answering(MockBody::Raw(Bytes::new()), file, methods)
+    }
+
+    fn websocket_endpoint(script: &str) -> Endpoint {
+        let script = WebSocketScript::parse(script.as_bytes()).unwrap();
+
+        endpoint_answering(MockBody::WebSocket(Arc::new(script)), "script", &["GET"])
+    }
+
+    fn endpoint_answering(body: MockBody, file: &str, methods: &[&str]) -> Endpoint {
         Endpoint {
-            body: MockBody::Raw(Bytes::new()),
+            body,
             method: methods
                 .iter()
                 .map(|method| method.parse().unwrap())
@@ -600,6 +621,48 @@ mod tests {
         assert!(store.is_empty());
         assert_eq!(found(&store, "/api/hello", ""), None);
         assert_eq!(found(&store, "/api/user/42", ""), None);
+    }
+
+    #[test]
+    fn only_a_websocket_endpoint_holds_connections_and_its_script_sets_the_limit() {
+        let mut store = store_with(&["/api/hello"]);
+        store.insert("/ws".to_string(), websocket_endpoint(r#"{ "maxConnections": 2 }"#), None);
+
+        let rest = store.find("/api/hello", "", &Method::GET).unwrap();
+        let websocket = store.find("/ws", "", &Method::GET).unwrap();
+
+        assert!(rest.connections.is_none());
+        assert_eq!(websocket.connections.as_ref().unwrap().free_slots(), 2);
+    }
+
+    #[tokio::test]
+    async fn removing_a_websocket_endpoint_closes_its_connections() {
+        let mut store = EndpointStore::default();
+        let id = store.insert("/ws".to_string(), websocket_endpoint("{}"), None).id;
+        let route = store.find("/ws", "", &Method::GET).unwrap();
+        let mut connection = route.connections.as_ref().unwrap().try_open().unwrap();
+
+        store.remove(id);
+
+        // Still held here, so the connection was told and did not just see the route go.
+        assert_eq!(route.id, id);
+        connection.closed().await;
+    }
+
+    #[tokio::test]
+    async fn registering_a_websocket_endpoint_again_closes_the_connections_of_the_old_one() {
+        let mut store = EndpointStore::default();
+        store.insert("/ws".to_string(), websocket_endpoint("{}"), None);
+        let old = store.find("/ws", "", &Method::GET).unwrap();
+        let mut connection = old.connections.as_ref().unwrap().try_open().unwrap();
+
+        store.insert("/ws".to_string(), websocket_endpoint("{}"), None);
+
+        connection.closed().await;
+
+        let new = store.find("/ws", "", &Method::GET).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(new.connections.as_ref().unwrap().free_slots(), 100);
     }
 
     #[test]

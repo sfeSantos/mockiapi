@@ -10,7 +10,7 @@ use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::persistence;
 use mockiapi::models::Endpoints;
-use mockiapi::routes::{admin_routes, dashboard_routes, mock_routes};
+use mockiapi::routes::{admin_routes, dashboard_routes, mock_routes, websocket_routes};
 
 #[tokio::main]
 async fn main() {
@@ -46,6 +46,8 @@ async fn main() {
 
     let routes = admin_routes(endpoints.clone(), Arc::clone(&registry))
         .or(dashboard_routes())
+        // Before the mocks, which answer everything: an upgrade has to be seen first.
+        .or(websocket_routes(endpoints.clone()))
         .or(mock_routes(endpoints, registry, body_limit))
         .with(warp::cors().allow_any_origin())
         .with(access_log());

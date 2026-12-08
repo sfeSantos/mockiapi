@@ -25,6 +25,15 @@
       "grpcService": "com.example.BookService",
       "grpcRPC": "GetBook",
       "body": { "id": "b123", "title": "Mock Book" }
+    },
+    {
+      "path": "/ws/prices",
+      "type": "WebSocket",
+      "group": "prices",
+      "body": {
+        "onConnect": [{ "type": "welcome" }],
+        "periodic": { "intervalMs": 1000, "loop": true, "messages": [{ "price": 10.5 }, { "price": 10.7 }] }
+      }
     }
   ]
 }

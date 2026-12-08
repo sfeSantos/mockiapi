@@ -10,6 +10,7 @@ use crate::middlewares::grpc_registry::GrpcRegistry;
 use crate::models::grpc::GrpcMockResponse;
 use crate::models::{
     AuthData, Endpoint, EndpointKind, Endpoints, GraphQlMock, MockBody, OperationTemplates, RateLimit, RegistrationError,
+    WebSocketScript,
 };
 use crate::persistence::response_file;
 use crate::routing::Route;
@@ -33,25 +34,37 @@ pub enum Protocol {
     Rest,
     GraphQl,
     Grpc { service: String, rpc: String },
+    WebSocket,
 }
 
 impl Protocol {
-    /// Reads the protocol from the loose fields the form and the saved endpoints keep it in.
+    /// Reads the protocol from the loose fields the form, a mocks file and the saved
+    /// endpoints keep it in: the type, when it is said, and the two names of a gRPC mock.
     ///
-    /// An empty name counts as missing: the form sends both for every kind of endpoint.
+    /// Without a type, the names alone make a gRPC mock and anything else is REST. An empty
+    /// name counts as missing: the form sends both for every kind of endpoint.
     pub fn from_fields(
+        kind: Option<EndpointKind>,
         grpc_service: Option<String>,
         grpc_rpc: Option<String>,
-        is_graphql: bool,
     ) -> Result<Self, RegistrationError> {
         let named = |name: Option<String>| name.filter(|name| !name.is_empty());
 
-        match (named(grpc_service), named(grpc_rpc)) {
-            (Some(service), Some(rpc)) => Ok(Protocol::Grpc { service, rpc }),
-            (Some(_), None) => Err(RegistrationError::Invalid("grpcRPC is required when grpcService is set")),
+        match (kind, named(grpc_service), named(grpc_rpc)) {
+            (None | Some(EndpointKind::Grpc), Some(service), Some(rpc)) => Ok(Protocol::Grpc { service, rpc }),
+            (None | Some(EndpointKind::Grpc), Some(_), None) => {
+                Err(RegistrationError::Invalid("grpcRPC is required when grpcService is set"))
+            }
+            (Some(EndpointKind::Grpc), None, _) => {
+                Err(RegistrationError::Invalid("a gRPC endpoint needs grpcService and grpcRPC"))
+            }
+            (Some(_), Some(_), _) => {
+                Err(RegistrationError::Invalid("grpcService is only for an endpoint of type gRPC"))
+            }
             // A grpcRPC alone means nothing.
-            (None, _) if is_graphql => Ok(Protocol::GraphQl),
-            (None, _) => Ok(Protocol::Rest),
+            (Some(EndpointKind::GraphQl), None, _) => Ok(Protocol::GraphQl),
+            (Some(EndpointKind::WebSocket), None, _) => Ok(Protocol::WebSocket),
+            (None | Some(EndpointKind::Rest), None, _) => Ok(Protocol::Rest),
         }
     }
 
@@ -60,6 +73,7 @@ impl Protocol {
             Protocol::Rest => EndpointKind::Rest,
             Protocol::GraphQl => EndpointKind::GraphQl,
             Protocol::Grpc { .. } => EndpointKind::Grpc,
+            Protocol::WebSocket => EndpointKind::WebSocket,
         }
     }
 }
@@ -131,6 +145,11 @@ impl RegistrationRequest {
         }
 
         let method = self.methods()?;
+
+        if self.protocol == Protocol::WebSocket {
+            check_websocket_settings(&method, self.rate_limit)?;
+        }
+
         let group = self.group
             .map(|group| group.trim().to_string())
             .filter(|group| !group.is_empty());
@@ -166,6 +185,7 @@ impl RegistrationRequest {
 
                 (MockBody::GraphQl(mock), None)
             }
+            Protocol::WebSocket => (MockBody::WebSocket(Arc::new(WebSocketScript::parse(&upload)?)), None),
             // Cloning `Bytes` shares the upload with the copy that is written to disk.
             Protocol::Rest => (MockBody::Raw(upload.clone()), None),
         };
@@ -189,6 +209,19 @@ impl RegistrationRequest {
 fn parse_method(method: &str) -> Result<Method, RegistrationError> {
     Method::from_bytes(method.to_ascii_uppercase().as_bytes())
         .map_err(|_| RegistrationError::Invalid("methods must be HTTP methods, such as GET or POST"))
+}
+
+/// A WebSocket connection starts as a GET, and nothing counts what happens after that.
+fn check_websocket_settings(methods: &[Method], rate_limit: Option<RateLimit>) -> Result<(), RegistrationError> {
+    if methods != [Method::GET] {
+        return Err(RegistrationError::Invalid("a WebSocket endpoint only answers GET"));
+    }
+
+    if rate_limit.is_some() {
+        return Err(RegistrationError::Invalid("rate_limit does not apply to a WebSocket endpoint"));
+    }
+
+    Ok(())
 }
 
 fn valid_status_code(code: Option<u16>) -> Result<u16, RegistrationError> {
@@ -248,7 +281,7 @@ fn kept_body(previous: &Endpoint, kind: EndpointKind, with_dynamic_vars: bool) -
             .to_document()
             .map(|document| MockBody::GraphQl(GraphQlMock::Static(document)))
             .ok_or(TEMPLATE_NEEDS_DYNAMIC_VARS),
-        // Cheap for REST: `Bytes` is shared, not copied.
+        // Cheap for REST and WebSocket: the content is shared, not copied.
         _ => Ok(previous.body.clone()),
     }
 }
@@ -472,14 +505,84 @@ mod tests {
     fn protocol_is_read_from_the_loose_fields() {
         let named = |name: &str| Some(name.to_string());
 
-        assert_eq!(Protocol::from_fields(None, None, false), Ok(Protocol::Rest));
-        assert_eq!(Protocol::from_fields(None, None, true), Ok(Protocol::GraphQl));
-        assert_eq!(Protocol::from_fields(named(""), named(""), false), Ok(Protocol::Rest));
-        assert_eq!(Protocol::from_fields(None, named("GetBook"), true), Ok(Protocol::GraphQl));
-        assert_eq!(
-            Protocol::from_fields(named("Books"), named("GetBook"), true),
-            Ok(Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() })
-        );
-        assert!(Protocol::from_fields(named("Books"), named(""), false).is_err());
+        let books = || Ok(Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() });
+
+        assert_eq!(Protocol::from_fields(None, None, None), Ok(Protocol::Rest));
+        assert_eq!(Protocol::from_fields(Some(EndpointKind::Rest), None, None), Ok(Protocol::Rest));
+        assert_eq!(Protocol::from_fields(Some(EndpointKind::GraphQl), None, None), Ok(Protocol::GraphQl));
+        assert_eq!(Protocol::from_fields(Some(EndpointKind::WebSocket), None, None), Ok(Protocol::WebSocket));
+        assert_eq!(Protocol::from_fields(None, named(""), named("")), Ok(Protocol::Rest));
+        assert_eq!(Protocol::from_fields(Some(EndpointKind::GraphQl), None, named("GetBook")), Ok(Protocol::GraphQl));
+        assert_eq!(Protocol::from_fields(None, named("Books"), named("GetBook")), books());
+        assert_eq!(Protocol::from_fields(Some(EndpointKind::Grpc), named("Books"), named("GetBook")), books());
+    }
+
+    #[test]
+    fn type_and_grpc_names_that_disagree_are_refused() {
+        let named = |name: &str| Some(name.to_string());
+        let reason = |kind, service, rpc| Protocol::from_fields(kind, service, rpc).unwrap_err().reason();
+
+        assert!(reason(None, named("Books"), named("")).contains("grpcRPC is required"));
+        assert!(reason(Some(EndpointKind::Grpc), None, None).contains("needs grpcService"));
+        assert!(reason(Some(EndpointKind::Grpc), named(""), named("GetBook")).contains("needs grpcService"));
+        assert!(reason(Some(EndpointKind::WebSocket), named("Books"), named("GetBook")).contains("only for"));
+        assert!(reason(Some(EndpointKind::Rest), named("Books"), None).contains("only for"));
+    }
+
+    fn websocket_request(script: &'static str) -> RegistrationRequest {
+        RegistrationRequest {
+            protocol: Protocol::WebSocket,
+            response: Some(Bytes::from_static(script.as_bytes())),
+            ..request()
+        }
+    }
+
+    #[test]
+    fn websocket_endpoint_is_built_from_its_script() {
+        let registration = websocket_request(r#"{ "onConnect": ["hello"], "maxConnections": 5 }"#)
+            .validate(None, Path::new("uploads"))
+            .unwrap();
+        let script = registration.endpoint.websocket_script().unwrap();
+
+        assert_eq!(registration.endpoint.kind(), EndpointKind::WebSocket);
+        assert_eq!(registration.endpoint.method, ["GET"]);
+        assert_eq!(script.on_connect.len(), 1);
+        assert_eq!(script.max_connections, 5);
+        assert!(registration.upload.is_some());
+        assert!(registration.grpc.is_none());
+    }
+
+    #[test]
+    fn websocket_endpoint_takes_only_what_a_connection_can_use() {
+        let post = RegistrationRequest { methods: vec!["POST".to_string()], ..websocket_request("{}") };
+        let both = RegistrationRequest { methods: vec!["GET".to_string(), "POST".to_string()], ..websocket_request("{}") };
+        let limited = RegistrationRequest {
+            rate_limit: Some(RateLimit { requests: 1, window_ms: 1000 }),
+            ..websocket_request("{}")
+        };
+
+        assert!(reason(post).contains("only answers GET"));
+        assert!(reason(both).contains("only answers GET"));
+        assert!(reason(limited).contains("rate_limit"));
+        assert!(reason(websocket_request("[]")).contains("WebSocket script"));
+    }
+
+    #[test]
+    fn websocket_endpoint_registered_again_without_a_script_keeps_the_one_it_has() {
+        let previous = websocket_request(r#"{ "onConnect": ["hello"] }"#)
+            .validate(None, Path::new("uploads"))
+            .unwrap()
+            .endpoint;
+        let update = RegistrationRequest { response: None, delay: Some(20), ..websocket_request("{}") };
+        let as_rest = RegistrationRequest { response: None, ..request() };
+
+        let registration = update.validate(Some(&previous), Path::new("uploads")).unwrap();
+
+        assert!(Arc::ptr_eq(
+            registration.endpoint.websocket_script().unwrap(),
+            previous.websocket_script().unwrap()
+        ));
+        assert_eq!(registration.endpoint.delay, Some(20));
+        assert!(as_rest.validate(Some(&previous), Path::new("uploads")).unwrap_err().reason().contains("type"));
     }
 }

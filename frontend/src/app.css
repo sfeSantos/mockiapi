@@ -996,3 +996,44 @@ pre {
   color: var(--accent);
   font-weight: 700;
 }
+
+.connection-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.message-log {
+  max-height: 320px;
+  margin: 0;
+  padding: 6px 0;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--panel);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.message-log li {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+  padding: 1px 12px;
+}
+
+.message-log .log-time {
+  color: var(--muted);
+  text-align: right;
+}
+
+.message-log .log-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-log .log-event .log-text {
+  color: var(--accent);
+  font-weight: 700;
+}

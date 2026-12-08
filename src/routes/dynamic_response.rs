@@ -77,5 +77,7 @@ async fn respond(
         }
         // A gRPC mock carries its own delay, which the gRPC handler applies.
         MockBody::Grpc { .. } => grpc::respond(body, grpc_registry).await,
+        // A request that asks for the upgrade never gets here: the WebSocket routes answer it first.
+        MockBody::WebSocket(_) => Err(MockError::UpgradeRequired),
     }
 }

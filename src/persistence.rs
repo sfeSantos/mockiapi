@@ -27,8 +27,9 @@ pub const ENDPOINTS_FILE: &str = "endpoints.json";
 ///
 /// Version 1 named each response by its path from the working directory, such as
 /// `uploads/<uuid>.json`. Version 2 keeps the file name only, so the data directory can be
-/// moved or mounted somewhere else.
-const VERSION: u32 = 2;
+/// moved or mounted somewhere else. Version 3 added the WebSocket type, which a server that
+/// only knows the three older types cannot read.
+const VERSION: u32 = 3;
 
 /// The oldest shape this server still reads.
 const OLDEST_VERSION: u32 = 1;
@@ -155,9 +156,9 @@ impl<'route> StoredEndpoint<'route> {
     /// What the endpoint asks to register, with the response it was saved with.
     fn into_request(self, response: Bytes) -> Result<RegistrationRequest, RegistrationError> {
         let protocol = Protocol::from_fields(
+            Some(self.kind),
             self.grpc_service.map(Cow::into_owned),
             self.grpc_rpc.map(Cow::into_owned),
-            self.kind == EndpointKind::GraphQl,
         )?;
 
         Ok(RegistrationRequest {
@@ -398,12 +399,26 @@ mod tests {
     }
 
     #[test]
+    fn websocket_endpoint_is_stored_by_its_type() {
+        let endpoint = stored(
+            r#"{ "version": 3, "endpoints": [ {
+                "id": 1, "path": "/ws/prices", "type": "WebSocket", "method": ["GET"], "file": "prices.json"
+            } ] }"#,
+        )
+        .unwrap()
+        .remove(0);
+        let request = endpoint.into_request(Bytes::from_static(b"{}")).unwrap();
+
+        assert_eq!(request.protocol, Protocol::WebSocket);
+    }
+
+    #[test]
     fn file_of_another_version_is_named_as_such() {
-        let newer = stored(r#"{ "version": 3, "sets": {} }"#).unwrap_err();
+        let newer = stored(r#"{ "version": 4, "sets": {} }"#).unwrap_err();
         let none = stored(r#"{ "version": 0, "endpoints": [] }"#).unwrap_err();
 
-        assert_eq!(newer, PersistenceError::UnknownVersion(3));
-        assert!(newer.to_string().contains("version 3"));
+        assert_eq!(newer, PersistenceError::UnknownVersion(4));
+        assert!(newer.to_string().contains("version 4"));
         assert_eq!(none, PersistenceError::UnknownVersion(0));
     }
 

@@ -340,11 +340,11 @@ async fn mocks_file_is_registered_over_the_saved_endpoints() {
         .expect("the mocks file could not be loaded");
     restarted.endpoints.save().await;
 
-    assert_eq!(loaded.registered, 6);
-    assert_eq!(restarted.list().await.len(), 7);
+    assert_eq!(loaded.registered, 7);
+    assert_eq!(restarted.list().await.len(), 8);
     assert!(restarted.get("/api/users").await.1.contains("Ada"));
     assert_eq!(restarted.get("/persist/mocks/own").await.1, r#"{"own":true}"#);
-    assert_eq!(saved_paths(&file).len(), 7);
+    assert_eq!(saved_paths(&file).len(), 8);
 
     restarted.clear().await;
 }
@@ -355,13 +355,13 @@ async fn file_that_cannot_be_read_is_refused_and_left_as_it_is() {
     let newer = endpoints_file("newer");
 
     std::fs::write(&file, "{ not json").unwrap();
-    std::fs::write(&newer, r#"{ "version": 3, "sets": [] }"#).unwrap();
+    std::fs::write(&newer, r#"{ "version": 4, "sets": [] }"#).unwrap();
 
     let (server, broken) = Server::try_start(&file).await;
     let (_, unknown) = Server::try_start(&newer).await;
 
     assert!(matches!(broken, Err(PersistenceError::Invalid(_))));
-    assert_eq!(unknown, Err(PersistenceError::UnknownVersion(3)));
+    assert_eq!(unknown, Err(PersistenceError::UnknownVersion(4)));
     assert!(server.endpoints.is_empty());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
 }
@@ -393,7 +393,7 @@ async fn responses_are_kept_in_the_data_directory_and_saved_by_name() {
 
     assert_eq!(upload.parent(), Some(directory));
     assert_eq!(std::fs::read_to_string(&upload).unwrap(), r#"{"here":true}"#);
-    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["version"], 3);
     assert_eq!(Some(saved_name), upload.file_name().and_then(|name| name.to_str()));
 
     server.clear().await;
@@ -456,7 +456,7 @@ async fn file_of_the_first_version_is_restored_and_saved_again_by_name() {
 
     let saved = saved(&file);
 
-    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["version"], 3);
     assert_eq!(saved["endpoints"][0]["file"], "old-response.json");
 
     server.clear().await;

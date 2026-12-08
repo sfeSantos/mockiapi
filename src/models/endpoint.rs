@@ -1,10 +1,11 @@
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, Serializer};
 use warp::http::{Method, StatusCode};
-use crate::models::{AuthData, GraphQlMock};
+use crate::models::{AuthData, GraphQlMock, WebSocketScript};
 
 /// Protocol an endpoint was registered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,20 @@ pub enum EndpointKind {
     GraphQl,
     #[serde(rename = "gRPC")]
     Grpc,
+    WebSocket,
+}
+
+impl EndpointKind {
+    /// Reads the name `GET /list` gives a kind, such as `GraphQL`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "REST" => Some(EndpointKind::Rest),
+            "GraphQL" => Some(EndpointKind::GraphQl),
+            "gRPC" => Some(EndpointKind::Grpc),
+            "WebSocket" => Some(EndpointKind::WebSocket),
+            _ => None,
+        }
+    }
 }
 
 /// What an endpoint answers with, prepared once at registration so that serving a
@@ -28,6 +43,8 @@ pub enum MockBody {
     /// gRPC: the answers live in the gRPC registry, keyed by service and method. The two
     /// names are kept here so the mock can be registered again after a restart.
     Grpc { service: String, rpc: String },
+    /// WebSocket: the messages to send to each client. Shared with every open connection.
+    WebSocket(Arc<WebSocketScript>),
 }
 
 impl MockBody {
@@ -36,6 +53,7 @@ impl MockBody {
             MockBody::Raw(_) => EndpointKind::Rest,
             MockBody::GraphQl(_) => EndpointKind::GraphQl,
             MockBody::Grpc { .. } => EndpointKind::Grpc,
+            MockBody::WebSocket(_) => EndpointKind::WebSocket,
         }
     }
 }
@@ -69,7 +87,15 @@ impl Endpoint {
     pub fn grpc_target(&self) -> Option<(&str, &str)> {
         match &self.body {
             MockBody::Grpc { service, rpc } => Some((service, rpc)),
-            MockBody::Raw(_) | MockBody::GraphQl(_) => None,
+            MockBody::Raw(_) | MockBody::GraphQl(_) | MockBody::WebSocket(_) => None,
+        }
+    }
+
+    /// The script a WebSocket endpoint plays to its clients.
+    pub fn websocket_script(&self) -> Option<&Arc<WebSocketScript>> {
+        match &self.body {
+            MockBody::WebSocket(script) => Some(script),
+            MockBody::Raw(_) | MockBody::GraphQl(_) | MockBody::Grpc { .. } => None,
         }
     }
 
@@ -143,6 +169,17 @@ mod tests {
         for text in ["", "10", "ten/1000", "10/second", "-1/1000", "10/1000/5"] {
             assert_eq!(text.parse::<RateLimit>(), Err(InvalidRateLimit), "{text}");
         }
+    }
+
+    #[test]
+    fn kind_is_read_from_the_name_it_is_listed_with() {
+        for kind in [EndpointKind::Rest, EndpointKind::GraphQl, EndpointKind::Grpc, EndpointKind::WebSocket] {
+            let listed = serde_json::to_value(kind).unwrap();
+
+            assert_eq!(EndpointKind::from_name(listed.as_str().unwrap()), Some(kind));
+        }
+
+        assert_eq!(EndpointKind::from_name("websocket"), None);
     }
 
     #[test]

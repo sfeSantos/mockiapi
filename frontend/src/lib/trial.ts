@@ -23,6 +23,8 @@ const SAMPLE_BODIES: Record<Endpoint['type'], string> = {
     REST: '',
     GraphQL: '{ "query": "query getUser { id name }" }',
     gRPC: '{ "service": "com.example.BookService", "rpc": "GetBook", "request": {} }',
+    // A WebSocket endpoint is not called with a request: see `connection.ts`.
+    WebSocket: '',
 };
 
 /** The request that calls an endpoint as it was registered, credentials included. */
@@ -72,7 +74,7 @@ export function curlFor(trial: Trial, origin: string): string {
     return parts.join(' ');
 }
 
-function shellQuote(text: string): string {
+export function shellQuote(text: string): string {
     return `'${text.replaceAll("'", "'\\''")}'`;
 }
 

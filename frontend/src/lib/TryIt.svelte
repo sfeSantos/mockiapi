@@ -1,5 +1,6 @@
 <script lang="ts">
     import { untrack } from 'svelte';
+    import ConnectionPanel from './ConnectionPanel.svelte';
     import { authorizationFor, curlFor, send, trialFor } from './trial';
     import type { TrialResult } from './trial';
     import type { Endpoint } from './types';
@@ -55,7 +56,9 @@
         <span>Try it</span>
     </div>
 
-    {#if trial && endpoint}
+    {#if endpoint?.type === 'WebSocket'}
+        <ConnectionPanel {endpoint} />
+    {:else if trial && endpoint}
         <div class="trial-request">
             <form onsubmit={submit}>
                 <div class="request-line">
