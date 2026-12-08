@@ -15,8 +15,10 @@ pub mod endpoints;
 pub mod import;
 pub mod dashboard;
 pub mod dynamic_response;
+pub mod websocket;
 
 pub use dashboard::dashboard_routes;
+pub use websocket::websocket_routes;
 
 const MAX_UPLOAD_BYTES: u64 = 5_000_000;
 
@@ -63,18 +65,21 @@ pub fn mock_routes(
     grpc_registry: Arc<GrpcRegistry>,
     body_limit: u64,
 ) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
-    let raw_query = warp::query::raw()
-        .or(warp::any().map(String::new))
-        .unify();
-
     warp::method()
         .and(warp::path::full())
-        .and(raw_query)
+        .and(raw_query())
         .and(warp::header::optional::<String>(AUTHORIZATION.as_str()))
         .and(limited_body(body_limit))
         .and(with(endpoints))
         .and(with(grpc_registry))
         .then(serve_dynamic_response)
+}
+
+/// The query string as it was sent, or an empty one.
+fn raw_query() -> impl Filter<Extract = (String,), Error = Infallible> + Clone {
+    warp::query::raw()
+        .or(warp::any().map(String::new))
+        .unify()
 }
 
 /// Extracts the request body, or the reason it was not taken. It never rejects for the

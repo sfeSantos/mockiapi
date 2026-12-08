@@ -121,11 +121,12 @@ async fn test_yaml_file_registers_every_kind_of_endpoint() {
     assert_the_example_endpoints_answer(&server).await;
     server.clear().await;
 
-    assert_eq!(loaded, Loaded { registered: 6, warnings: Vec::new() });
-    assert_eq!(listed.len(), 6);
+    assert_eq!(loaded, Loaded { registered: 7, warnings: Vec::new() });
+    assert_eq!(listed.len(), 7);
     assert_eq!(listed[0]["group"], "users");
     assert_eq!(listed[4]["type"], "GraphQL");
     assert_eq!(listed[5]["type"], "gRPC");
+    assert_eq!(listed[6]["type"], "WebSocket");
 }
 
 #[tokio::test]
@@ -136,7 +137,7 @@ async fn test_json_file_registers_the_same_endpoints() {
     assert_the_example_endpoints_answer(&server).await;
     server.clear().await;
 
-    assert_eq!(loaded.registered, 6);
+    assert_eq!(loaded.registered, 7);
 }
 
 #[tokio::test]

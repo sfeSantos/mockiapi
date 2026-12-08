@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt;
+use warp::http::header::{HeaderValue, CONNECTION, UPGRADE};
 use warp::http::{Response, StatusCode};
 use bytes::Bytes;
 use crate::models::InvalidRateLimit;
@@ -20,6 +21,10 @@ pub enum MockError {
     InvalidGrpcRequest,
     /// A GraphQL mock with dynamic variables did not come out as JSON for this request.
     InvalidMockTemplate,
+    /// A plain HTTP request reached an endpoint that only speaks WebSocket.
+    UpgradeRequired,
+    /// A WebSocket endpoint already holds as many clients as its script allows.
+    TooManyConnections,
 }
 
 impl MockError {
@@ -34,6 +39,8 @@ impl MockError {
                 StatusCode::BAD_REQUEST
             }
             MockError::InvalidMockTemplate => StatusCode::INTERNAL_SERVER_ERROR,
+            MockError::UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
+            MockError::TooManyConnections => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -48,12 +55,21 @@ impl MockError {
             MockError::InvalidGraphQLRequest => "Invalid GraphQL request\n",
             MockError::InvalidGrpcRequest => "Invalid gRPC request\n",
             MockError::InvalidMockTemplate => "The mock is not valid JSON once its placeholders are filled\n",
+            MockError::UpgradeRequired => "This is a WebSocket endpoint: connect with a WebSocket client\n",
+            MockError::TooManyConnections => "Too many open connections\n",
         }
     }
 
     pub fn into_response(self) -> Response<Bytes> {
         let mut response = Response::new(Bytes::from_static(self.message().as_bytes()));
         *response.status_mut() = self.status();
+
+        // A 426 has to name the protocol it asks for.
+        if self == MockError::UpgradeRequired {
+            let headers = response.headers_mut();
+            headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        }
 
         response
     }

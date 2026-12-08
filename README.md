@@ -20,11 +20,12 @@ What an endpoint can do:
 - require Basic auth or a bearer token
 - answer GraphQL queries and mutations, returning only the selected fields
 - answer simulated gRPC calls sent as JSON over HTTP
+- hold a WebSocket open and push messages to the client, on connect and then on an interval
 
 Two things to know before you start:
 
-- Endpoints are saved as you register them and [come back after a restart](#10-keep-your-endpoints-across-restarts). They can also be written in a [mocks file](#9-start-with-your-mocks-already-loaded) that is loaded at every start.
-- The response file must be JSON. The server always answers with `Content-Type: application/json`.
+- Endpoints are saved as you register them and [come back after a restart](#11-keep-your-endpoints-across-restarts). They can also be written in a [mocks file](#10-start-with-your-mocks-already-loaded) that is loaded at every start.
+- The response file must be JSON. The server always answers with `Content-Type: application/json`. A WebSocket endpoint takes a script in place of a response, also JSON.
 
 ## Contents
 
@@ -35,10 +36,11 @@ Two things to know before you start:
 5. [Protect an endpoint](#5-protect-an-endpoint)
 6. [Mock a GraphQL API](#6-mock-a-graphql-api)
 7. [Mock a gRPC call](#7-mock-a-grpc-call)
-8. [List, change and delete endpoints](#8-list-change-and-delete-endpoints)
-9. [Start with your mocks already loaded](#9-start-with-your-mocks-already-loaded)
-10. [Keep your endpoints across restarts](#10-keep-your-endpoints-across-restarts)
-11. [Reference](#reference)
+8. [Mock a WebSocket](#8-mock-a-websocket)
+9. [List, change and delete endpoints](#9-list-change-and-delete-endpoints)
+10. [Start with your mocks already loaded](#10-start-with-your-mocks-already-loaded)
+11. [Keep your endpoints across restarts](#11-keep-your-endpoints-across-restarts)
+12. [Reference](#reference)
 
 ## 1. Start the server
 
@@ -123,7 +125,7 @@ The server prints:
 
 Open http://localhost:3001 in a browser. You should see the **MockiAPI** dashboard. A strip at the top counts the endpoints, their groups, how many are protected and how many answer with a delay or under a rate limit. Below it are three columns: the list of endpoints, empty for now, the form for a new endpoint, and a **Try it** panel.
 
-The server creates an `uploads` directory in the directory it was started from. That is where it keeps a copy of each response file, and the list of endpoints that lets it [bring them back after a restart](#10-keep-your-endpoints-across-restarts).
+The server creates an `uploads` directory in the directory it was started from. That is where it keeps a copy of each response file, and the list of endpoints that lets it [bring them back after a restart](#11-keep-your-endpoints-across-restarts).
 
 ## 2. Register your first endpoint
 
@@ -543,7 +545,116 @@ How it behaves:
 - A service or method that was not registered gets `404` with `{"error":"Mock not found"}`.
 - The status code and delay from the form apply to the answer.
 
-## 8. List, change and delete endpoints
+## 8. Mock a WebSocket
+
+A WebSocket endpoint has no single response. It has a script: the messages to send when a client connects, and the messages to send after that, one per interval. Anything that pushes data to a client can be mocked this way, such as prices, notifications or the progress of a job.
+
+Create `prices.json`:
+
+```json
+{
+  "onConnect": [{ "type": "welcome" }],
+  "periodic": {
+    "intervalMs": 1000,
+    "loop": true,
+    "messages": [{ "price": 10.5 }, { "price": 10.7 }]
+  }
+}
+```
+
+**In the dashboard**, open the **WebSocket** tab and fill in:
+
+| Field | Value |
+|---|---|
+| Path | `/ws/prices` |
+| Script (JSON File) | `prices.json` |
+
+**With curl:**
+
+```bash
+curl -X POST http://localhost:3001/register \
+  -F path=/ws/prices \
+  -F methods=GET \
+  -F type=WebSocket \
+  -F file=@prices.json
+```
+
+Connect with any WebSocket client. With [websocat](https://github.com/vi/websocat):
+
+```bash
+websocat ws://localhost:3001/ws/prices
+```
+
+```
+{"type":"welcome"}
+{"price":10.5}
+{"price":10.7}
+{"price":10.5}
+```
+
+The first line arrives at once, and then one line a second. In the dashboard, **Try it** has a **Connect** button for the endpoint and shows the messages as they arrive.
+
+### The script
+
+Every field is optional. An empty script, `{}`, accepts clients and sends nothing.
+
+| Field | Value |
+|---|---|
+| `onConnect` | A list of messages, sent in order as soon as a client connects |
+| `periodic.intervalMs` | The time between two periodic messages, in milliseconds. At least 1. The first one goes out one interval after the connect messages |
+| `periodic.messages` | A list of messages, sent one per interval. At least one |
+| `periodic.loop` | `true` to start the list again after its last message. Defaults to `false` |
+| `maxConnections` | How many clients the endpoint holds at once, from 1 to 10000. Defaults to 100 |
+
+Each message is one text frame. A message written as a string is sent as that text, without the quotes. Any other JSON value is sent as it is written in the script file, without the whitespace between its parts.
+
+How it behaves:
+
+- **When the list ends.** With `loop` off, the server stops sending after the last periodic message and keeps the connection open. It is the client that leaves.
+- **What the client sends** is read and thrown away. The endpoint does not answer messages, and it sends no binary frames.
+- **A plain HTTP request** to the path gets `426 Upgrade Required`. The endpoint answers `GET` only, so another method gets `405`.
+- **Changing or deleting the endpoint** closes every connection it holds, with close code `1000`. A client that reconnects after a change gets the new script.
+- **A client over `maxConnections`** is refused with `503`. A slot is free again as soon as a client disconnects.
+- **Delay** is waited once, after the connection opens and before the first message. A rate limit and a status code mean nothing to a connection: the first is refused at registration and the second is ignored.
+
+### Placeholders in messages
+
+With dynamic variables on, `{{name}}` placeholders are filled from the request that opened the connection: the `{name}` segments of the path and the query parameters. `{{timestamp}}` is the moment each message is sent.
+
+```bash
+curl -X POST http://localhost:3001/register \
+  -F 'path=/ws/rooms/{room}' \
+  -F methods=GET \
+  -F type=WebSocket \
+  -F with_dynamic_vars=true \
+  -F 'file={ "periodic": { "intervalMs": 1000, "loop": true, "messages": [{ "room": "{{room}}", "user": "{{user}}", "at": "{{timestamp}}" }] } };type=application/json'
+
+websocat 'ws://localhost:3001/ws/rooms/lobby?user=ada'
+```
+
+```
+{"room":"lobby","user":"ada","at":"2026-12-08T16:41:59.642081714+00:00"}
+```
+
+The script has to be valid JSON, so a placeholder always sits inside a string: `"{{room}}"`, never a bare `{{room}}`.
+
+### Protecting a WebSocket endpoint
+
+Credentials are registered as for any endpoint, and are checked before the connection opens. A client without them gets `401` and no WebSocket.
+
+```bash
+websocat -H='Authorization: Bearer mock-token-123' ws://localhost:3001/ws/prices
+```
+
+A browser cannot set headers when it opens a WebSocket, so a bearer token is also accepted in the query, as `access_token`:
+
+```js
+new WebSocket('ws://localhost:3001/ws/prices?access_token=mock-token-123');
+```
+
+Basic auth only works through the header. The token in the query is not written to the [log](#logs), and it is not available to messages as `{{access_token}}`.
+
+## 9. List, change and delete endpoints
 
 The dashboard lists every endpoint on the left, with its methods and its path. A path with one endpoint for `GET` and another for `POST` shows up twice. **Group by** splits the list by the group you gave each endpoint, or by HTTP method. Click an endpoint to open it:
 
@@ -555,6 +666,8 @@ The dashboard lists every endpoint on the left, with its methods and its path. A
 **New endpoint**, at the top, goes back to an empty form. **Theme**, next to it, switches the colours of the dashboard between green, blue, gray and black, and the browser remembers the choice. The search box above the list filters it by path or group, and the open endpoint is kept in the address of the page, so a reload comes back to it.
 
 A gRPC mock cannot be changed without a file: fill in the service and the method again and choose its response.
+
+Saving a WebSocket endpoint closes the connections it holds, whatever was changed.
 
 **With curl**, change an endpoint by registering its path and method again. Without `-F file=...`, the response is kept:
 
@@ -623,7 +736,7 @@ After that, `GET /api/slow` is back to `404`.
 
 Both also take the registered path in place of the id, URL-encoded (`/` becomes `%2F`): `curl -X DELETE http://localhost:3001/delete/%2Fapi%2Fhello`. By path, `delete` removes every endpoint of that path, and `content` answers only when the path has a single one.
 
-## 9. Start with your mocks already loaded
+## 10. Start with your mocks already loaded
 
 Registering by hand is fine while you explore. For a set of mocks you want every day, in CI or in a container, describe them in a file and give it to the server:
 
@@ -678,14 +791,16 @@ The same file in JSON:
 |---|---|---|
 | `path` | yes | As in a registration: starts with `/`, may contain `{name}` segments and a query string |
 | `methods` | no | A list. Defaults to `[GET]`, and to `[POST]` for GraphQL and gRPC |
-| `file` or `body` | one of them | The response. `file` is a path relative to the mocks file. `body` is the response itself; written as text it is used as it is, which is how a template with bare `{{name}}` placeholders is given |
+| `file` or `body` | one of them | The response, or the [script](#the-script) of a WebSocket endpoint. `file` is a path relative to the mocks file. `body` is the response itself; written as text it is used as it is, which is how a template with bare `{{name}}` placeholders is given |
 | `group` | no | The label the dashboard sorts the endpoint under |
 | `status_code`, `delay` | no | Numbers, as in a registration |
 | `rate_limit` | no | `10/1000`, or `{ requests: 10, window_ms: 1000 }` |
 | `authentication` | no | `{ username: ..., password: ... }` or `{ tokenData: ... }` |
 | `with_dynamic_vars` | no | `true` to replace `{{name}}` placeholders |
-| `type` | no | `REST` (the default), `GraphQL` or `gRPC` |
+| `type` | no | `REST` (the default), `GraphQL`, `gRPC` or `WebSocket` |
 | `grpcService`, `grpcRPC` | for gRPC | The service and the method the mock answers |
+
+A script written as `body` is read as data and written out again, so the keys of each message come out in alphabetical order. Give the script as a `file` when the order matters.
 
 A complete example with every kind of endpoint is in [`tests/fixtures/mocks/mocks.yaml`](tests/fixtures/mocks/mocks.yaml).
 
@@ -762,7 +877,7 @@ The name of the file tells YAML from JSON. An imported endpoint replaces the one
 
 An uploaded file has no directory of its own, so `file:` does not work in it. Write every response in `body`.
 
-## 10. Keep your endpoints across restarts
+## 11. Keep your endpoints across restarts
 
 Nothing to set up: every endpoint you register, change or delete is saved, and the server brings them back the next time it starts, each with the id it had.
 
@@ -802,7 +917,7 @@ DATA_DIR=~/.local/share/mockiapi ./mockiapi-linux-amd64
 .: Restored 3 endpoints from /home/you/.local/share/mockiapi/endpoints.json
 ```
 
-`endpoints.json` names each response by its file name only, so the directory can be moved, renamed or mounted somewhere else: point `--data-dir` at the new place. That includes an `uploads` directory written by an earlier version, which is read as it is and saved in the new form at the next change. A version older than 0.1.10 does not read the new form, and says so.
+`endpoints.json` names each response by its file name only, so the directory can be moved, renamed or mounted somewhere else: point `--data-dir` at the new place. That includes an `uploads` directory written by an earlier version, which is read as it is and saved in the new form at the next change. A version older than 0.1.10 does not read the new form, and says so. The file got a new version number again when WebSocket endpoints were added, so a server from before them does not read a file written after, and says so too.
 
 ### Start empty
 
@@ -856,15 +971,16 @@ A volume can change its mount point at any time: nothing in it has to change, as
 |---|---|---|
 | `id` | no | The id of the endpoint to change, as `GET /list` gives it. Needed only to change its methods. |
 | `path` | yes | Starts with `/`. May contain `{name}` segments and a query string. |
-| `methods` | yes | Comma-separated HTTP methods, for example `GET,POST` |
+| `methods` | yes | Comma-separated HTTP methods, for example `GET,POST`. Always `GET` for a WebSocket endpoint |
 | `group` | no | A label such as `users`, used to sort the list in the dashboard |
-| `file` | for a new endpoint | The JSON response file, 5 MB at most. Left out for an endpoint that already exists, the response is kept (not for gRPC). |
+| `file` | for a new endpoint | The JSON response file, or the script of a WebSocket endpoint, 5 MB at most. Left out for an endpoint that already exists, the response is kept (not for gRPC). |
 | `status_code` | no | Defaults to 200 |
 | `delay` | no | Milliseconds |
-| `rate_limit` | no | `<requests>/<window in ms>` |
+| `rate_limit` | no | `<requests>/<window in ms>`. Not for a WebSocket endpoint |
 | `authentication` | no | `{"username":"...","password":"..."}` or `{"tokenData":"..."}` |
-| `with_dynamic_vars` | no | `true` to replace `{{name}}` placeholders (REST and GraphQL) |
-| `isGraphQL` | no | `true` for a GraphQL endpoint |
+| `with_dynamic_vars` | no | `true` to replace `{{name}}` placeholders (REST, GraphQL and WebSocket) |
+| `type` | no | `REST` (the default), `GraphQL`, `gRPC` or `WebSocket` |
+| `isGraphQL` | no | `true` for a GraphQL endpoint. The older way to say `type=GraphQL`, which wins when both are sent |
 | `grpcService`, `grpcRPC` | no | Both set for a gRPC mock |
 
 A form the server refuses gets `400` with the reason as a JSON string, for example `"path is required and must start with /"`.
@@ -880,11 +996,13 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 | 400 | `Invalid GraphQL request` | The GraphQL body is not a query or mutation, has several operations and no `operationName` that picks one, or expands too many fragment fields |
 | 400 | `Invalid gRPC request` | The gRPC body has no `service` or `rpc` |
 | 400 | `Request body could not be read` | The request body stopped arriving before its end |
-| 401 | `Unauthorized` | Missing or wrong `Authorization` header |
+| 401 | `Unauthorized` | Missing or wrong `Authorization` header, or `access_token` for a WebSocket endpoint |
 | 404 | `Resource not found` | No endpoint matches the path |
 | 405 | `Method not allowed` | The path is registered, but no endpoint of it answers this method |
 | 413 | `Request body too large` | The request body is over the [body limit](#limit-the-size-of-a-request-body) |
+| 426 | `This is a WebSocket endpoint: connect with a WebSocket client` | A request that is not a WebSocket upgrade reached a WebSocket endpoint |
 | 429 | `Rate limit exceeded` | The endpoint's budget for this method is used up |
+| 503 | `Too many open connections` | A WebSocket endpoint already holds as many clients as its script allows |
 
 ### Logs
 

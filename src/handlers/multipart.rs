@@ -2,7 +2,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt};
 use warp::multipart::{FormData, Part};
 use crate::handlers::registration::{Protocol, RegistrationRequest};
-use crate::models::{AuthData, RateLimit, RegistrationError};
+use crate::models::{AuthData, EndpointKind, RateLimit, RegistrationError};
 
 const UNREADABLE_FORM: RegistrationError = RegistrationError::Invalid("the form could not be read");
 
@@ -19,6 +19,9 @@ pub struct RegistrationForm {
     pub rate_limit: Option<String>,
     pub authentication: Option<String>,
     pub with_dynamic_vars: Option<String>,
+    /// The type of the endpoint, by the name `GET /list` gives it.
+    pub kind: Option<String>,
+    /// The older way to ask for a GraphQL endpoint. `type` wins when both are sent.
     pub is_graphql: Option<String>,
     pub grpc_service: Option<String>,
     pub grpc_rpc: Option<String>,
@@ -59,6 +62,7 @@ impl RegistrationForm {
             "rate_limit" => Some(&mut self.rate_limit),
             "authentication" => Some(&mut self.authentication),
             "with_dynamic_vars" => Some(&mut self.with_dynamic_vars),
+            "type" => Some(&mut self.kind),
             "isGraphQL" => Some(&mut self.is_graphql),
             "grpcService" => Some(&mut self.grpc_service),
             "grpcRPC" => Some(&mut self.grpc_rpc),
@@ -84,8 +88,8 @@ impl RegistrationForm {
     pub fn into_request(self) -> Result<RegistrationRequest, RegistrationError> {
         let rate_limit = parse_rate_limit(self.rate_limit.as_deref().unwrap_or_default())?;
         let authentication = parse_authentication(self.authentication.as_deref().unwrap_or_default())?;
-        let is_graphql = self.is_graphql.as_deref() == Some("true");
-        let protocol = Protocol::from_fields(self.grpc_service, self.grpc_rpc, is_graphql)?;
+        let kind = parse_kind(self.kind.as_deref().unwrap_or_default(), self.is_graphql.as_deref() == Some("true"))?;
+        let protocol = Protocol::from_fields(kind, self.grpc_service, self.grpc_rpc)?;
         let methods = self.methods
             .as_deref()
             .unwrap_or_default()
@@ -108,6 +112,17 @@ impl RegistrationForm {
             response: self.file,
         })
     }
+}
+
+/// The type the form asks for. An empty `type` leaves it to `isGraphQL` and the gRPC names.
+fn parse_kind(name: &str, is_graphql: bool) -> Result<Option<EndpointKind>, RegistrationError> {
+    if name.is_empty() {
+        return Ok(is_graphql.then_some(EndpointKind::GraphQl));
+    }
+
+    EndpointKind::from_name(name)
+        .map(Some)
+        .ok_or(RegistrationError::Invalid("type must be REST, GraphQL, gRPC or WebSocket"))
 }
 
 /// An empty value means no rate limit.

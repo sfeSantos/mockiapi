@@ -50,6 +50,12 @@ impl Credentials {
 
         false
     }
+
+    /// Checks a bearer token that came without its header, as a WebSocket client in a
+    /// browser has to send it.
+    pub fn accepts_token(&self, token: &str) -> bool {
+        self.bearer.as_deref() == Some(token)
+    }
 }
 
 #[cfg(test)]

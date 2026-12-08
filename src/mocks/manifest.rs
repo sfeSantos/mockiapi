@@ -72,15 +72,7 @@ pub fn entries(manifest: Manifest) -> Result<Parsed, MocksError> {
 impl ManifestEntry {
     fn into_mock(self, position: usize) -> Result<MockEntry, MocksError> {
         let refused = |reason: &str| MocksError::Entry { position, path: self.path.clone(), reason: reason.to_string() };
-        let kind = match (self.kind, self.grpc_service.is_some()) {
-            (None, true) | (Some(EndpointKind::Grpc), true) => EndpointKind::Grpc,
-            (Some(EndpointKind::Grpc), false) => {
-                return Err(refused("a gRPC endpoint needs grpcService and grpcRPC"));
-            }
-            (Some(_), true) => return Err(refused("grpcService is only for an endpoint of type gRPC")),
-            (kind, false) => kind.unwrap_or(EndpointKind::Rest),
-        };
-        let protocol = Protocol::from_fields(self.grpc_service, self.grpc_rpc, kind == EndpointKind::GraphQl)
+        let protocol = Protocol::from_fields(self.kind, self.grpc_service, self.grpc_rpc)
             .map_err(|error| refused(error.reason()))?;
         let rate_limit = match self.rate_limit {
             Some(limit) => limit.into_limit().map_err(|_| refused(InvalidRateLimit::REASON))?,
@@ -95,7 +87,7 @@ impl ManifestEntry {
 
         Ok(MockEntry {
             path: self.path,
-            methods: methods_or_default(self.methods, kind),
+            methods: methods_or_default(self.methods, protocol.kind()),
             group: self.group,
             protocol,
             status_code: self.status_code,
@@ -108,10 +100,14 @@ impl ManifestEntry {
     }
 }
 
-/// A REST endpoint answers GET unless it says otherwise. GraphQL and gRPC are always POST.
+/// A REST endpoint answers GET unless it says otherwise, and a WebSocket connection always
+/// starts as one. GraphQL and gRPC are always POST.
 fn methods_or_default(methods: Vec<String>, kind: EndpointKind) -> Vec<String> {
     if methods.is_empty() {
-        let method = if kind == EndpointKind::Rest { "GET" } else { "POST" };
+        let method = match kind {
+            EndpointKind::Rest | EndpointKind::WebSocket => "GET",
+            EndpointKind::GraphQl | EndpointKind::Grpc => "POST",
+        };
 
         return vec![method.to_string()];
     }
@@ -226,6 +222,17 @@ mod tests {
         assert_eq!(graphql.methods, ["POST"]);
         assert_eq!(grpc.methods, ["POST"]);
         assert_eq!(grpc.protocol, Protocol::Grpc { service: "Books".to_string(), rpc: "GetBook".to_string() });
+    }
+
+    #[test]
+    fn websocket_defaults_to_get_and_takes_its_script_as_the_response() {
+        let websocket = only_entry(
+            "endpoints:\n  - path: /ws/prices\n    type: WebSocket\n    body: { onConnect: [hello] }\n",
+        );
+
+        assert_eq!(websocket.protocol, Protocol::WebSocket);
+        assert_eq!(websocket.methods, ["GET"]);
+        assert!(matches!(websocket.response, ResponseSource::Inline(ref script) if script.starts_with(b"{")));
     }
 
     #[test]

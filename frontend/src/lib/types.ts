@@ -1,7 +1,7 @@
 export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 export type HttpMethod = (typeof HTTP_METHODS)[number];
 
-export const ENDPOINT_KINDS = ['REST', 'GraphQL', 'gRPC'] as const;
+export const ENDPOINT_KINDS = ['REST', 'GraphQL', 'gRPC', 'WebSocket'] as const;
 export type EndpointKind = (typeof ENDPOINT_KINDS)[number];
 
 export type AuthType = 'none' | 'basic' | 'token';

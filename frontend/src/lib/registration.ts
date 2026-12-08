@@ -4,6 +4,22 @@ import type { AuthData, AuthType, Endpoint, EndpointKind, HttpMethod } from './t
 export const GRAPHQL_PATH = '/api/graphql';
 export const GRPC_PATH = '/grpc';
 
+/** A script that shows every field, for someone writing their first one. */
+export const SAMPLE_SCRIPT = `{
+  "onConnect": [{ "type": "welcome" }],
+  "periodic": {
+    "intervalMs": 1000,
+    "loop": true,
+    "messages": [{ "price": 10.5 }, { "price": 10.7 }]
+  },
+  "maxConnections": 100
+}`;
+
+/** Whether an endpoint of this kind answers on a path of its own, not on a fixed one. */
+export function hasOwnPath(kind: EndpointKind): boolean {
+    return kind === 'REST' || kind === 'WebSocket';
+}
+
 /** Where the response comes from: a file on the user's machine, or text typed into the page. */
 export type ResponseSource = 'file' | 'text';
 
@@ -104,8 +120,8 @@ function credentialsOf(
 /**
  * Whether the server accepts this registration without a file.
  *
- * It does when a REST or GraphQL endpoint is being changed: the response it already has is
- * kept. A new endpoint needs one, and so does every gRPC mock.
+ * It does when a REST, GraphQL or WebSocket endpoint is being changed: the response it
+ * already has is kept. A new endpoint needs one, and so does every gRPC mock.
  */
 export function canKeepResponse(kind: EndpointKind, editing: boolean): boolean {
     return editing && kind !== 'gRPC';
@@ -114,8 +130,10 @@ export function canKeepResponse(kind: EndpointKind, editing: boolean): boolean {
 /**
  * Builds the multipart form `POST /register` expects.
  *
- * GraphQL and gRPC endpoints live on a fixed path and only answer POST, so the path and
- * the methods of the draft only count for REST. Optional fields left empty are not sent.
+ * GraphQL and gRPC endpoints live on a fixed path and only answer POST, and a WebSocket
+ * connection always starts as a GET, so the methods of the draft only count for REST.
+ * Optional fields left empty are not sent, and neither are the ones a WebSocket endpoint
+ * has no use for: a connection has no status code and is not counted by a rate limit.
  *
  * `editingId` is the id of the endpoint being changed, or `null` for a new one. Sending
  * it is what lets the methods of an endpoint change without registering another one.
@@ -141,12 +159,15 @@ export function toFormData(
     // Always sent, so that clearing the field takes the endpoint out of its group.
     form.append('group', draft.group.trim());
     form.append('methods', methodsOf(kind, draft).join(','));
-    form.append('isGraphQL', String(kind === 'GraphQL'));
+    form.append('type', kind);
     form.append('with_dynamic_vars', String(kind !== 'gRPC' && draft.dynamicVars));
-
-    appendOptional(form, 'status_code', draft.statusCode);
     appendOptional(form, 'delay', draft.delay);
-    appendOptional(form, 'rate_limit', draft.rateLimit.trim());
+
+    if (kind !== 'WebSocket') {
+        appendOptional(form, 'status_code', draft.statusCode);
+        appendOptional(form, 'rate_limit', draft.rateLimit.trim());
+    }
+
     appendOptional(form, 'authentication', authenticationOf(draft));
 
     if (kind === 'gRPC') {
@@ -183,7 +204,7 @@ function responseOf(kind: EndpointKind, draft: RegistrationDraft, storedText: st
     const mayBeTemplate = kind === 'REST' || (kind === 'GraphQL' && draft.dynamicVars);
 
     if (!mayBeTemplate && !isJson(text)) {
-        throw new InvalidDraft('The response must be valid JSON');
+        throw new InvalidDraft(kind === 'WebSocket' ? 'The script must be valid JSON' : 'The response must be valid JSON');
     }
 
     return new File([text], 'response.json', { type: 'application/json' });
@@ -215,11 +236,16 @@ function pathOf(kind: EndpointKind, draft: RegistrationDraft): string {
         case 'gRPC':
             return GRPC_PATH;
         case 'REST':
+        case 'WebSocket':
             return draft.path.trim();
     }
 }
 
 function methodsOf(kind: EndpointKind, draft: RegistrationDraft): HttpMethod[] {
+    if (kind === 'WebSocket') {
+        return ['GET'];
+    }
+
     if (kind !== 'REST') {
         return ['POST'];
     }

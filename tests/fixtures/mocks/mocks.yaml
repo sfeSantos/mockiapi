@@ -41,3 +41,17 @@ endpoints:
     body:
       id: b123
       title: Mock Book
+
+  # A script: one message when a client connects, then a price every second.
+  - path: /ws/prices
+    type: WebSocket
+    group: prices
+    body:
+      onConnect:
+        - type: welcome
+      periodic:
+        intervalMs: 1000
+        loop: true
+        messages:
+          - price: 10.5
+          - price: 10.7
