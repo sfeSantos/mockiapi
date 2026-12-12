@@ -6,6 +6,7 @@ use warp::{Filter, Rejection, Reply};
 use mockiapi::config::DEFAULT_BODY_LIMIT;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::Endpoints;
+use mockiapi::request_log::RequestLog;
 use mockiapi::routes::{admin_routes, mock_routes};
 use mockiapi::routing::Route;
 use serde_json::Value;
@@ -168,7 +169,7 @@ async fn test_delete_removes_the_grpc_mocks_of_the_endpoint() {
 fn admin_and_mocks(endpoints: Endpoints) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
     let registry = Arc::new(GrpcRegistry::new());
 
-    admin_routes(endpoints.clone(), Arc::clone(&registry)).or(mock_routes(endpoints, registry, DEFAULT_BODY_LIMIT))
+    admin_routes(endpoints.clone(), Arc::clone(&registry)).or(mock_routes(endpoints, registry, DEFAULT_BODY_LIMIT, RequestLog::off()))
 }
 
 async fn register_grpc(

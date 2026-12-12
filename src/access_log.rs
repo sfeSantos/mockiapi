@@ -3,12 +3,9 @@
 use std::fmt;
 use std::net::SocketAddr;
 use log::info;
-use warp::http::header::{HeaderMap, HeaderName, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
+use warp::http::header::HeaderMap;
 use warp::log::{Info, Log};
-
-/// Headers whose value is a secret of the client.
-const SECRET_HEADERS: [HeaderName; 3] = [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE];
-const REDACTED: &str = "<redacted>";
+use crate::request_log::{REDACTED, SECRET_HEADERS};
 
 /// Logs the client, the request line, the status, the time taken in milliseconds and the
 /// request headers. The line is only built when the `info` level is on.
@@ -58,7 +55,7 @@ impl fmt::Debug for WithoutSecrets<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warp::http::header::{HeaderValue, ACCEPT};
+    use warp::http::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 
     #[test]
     fn secrets_of_the_client_are_left_out_of_the_log() {

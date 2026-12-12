@@ -9,6 +9,7 @@ use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::mocks;
 use mockiapi::models::Endpoints;
 use mockiapi::persistence::{self, PersistenceError, Restored, ENDPOINTS_FILE};
+use mockiapi::request_log::RequestLog;
 use mockiapi::routes::{admin_routes, mock_routes};
 
 const BOUNDARY: &str = "mockiapi-test-boundary";
@@ -55,7 +56,7 @@ impl Server {
 
     fn routes(&self) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static {
         admin_routes(self.endpoints.clone(), Arc::clone(&self.registry))
-            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT))
+            .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT, RequestLog::off()))
     }
 
     async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, String) {

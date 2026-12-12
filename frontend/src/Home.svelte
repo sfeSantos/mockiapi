@@ -4,6 +4,7 @@
     import EndpointEditor from './lib/EndpointEditor.svelte';
     import EndpointNav from './lib/EndpointNav.svelte';
     import Logo from './lib/Logo.svelte';
+    import RequestLog from './lib/RequestLog.svelte';
     import SummaryStrip from './lib/SummaryStrip.svelte';
     import ThemePicker from './lib/ThemePicker.svelte';
     import TryIt from './lib/TryIt.svelte';
@@ -17,6 +18,14 @@
     let endpoints = $state<Endpoint[]>([]);
     /** Prefix of the address fragment that names the open endpoint, as in `#endpoint-3`. */
     const SELECTION_PREFIX = '#endpoint-';
+    /** The address fragment of the list of requests the mocks answered. */
+    const REQUESTS_FRAGMENT = '#requests';
+    const VIEWS = ['endpoints', 'requests'] as const;
+    type View = (typeof VIEWS)[number];
+    const VIEW_LABELS: Record<View, string> = { endpoints: 'Endpoints', requests: 'Requests' };
+
+    /** What the page shows: the endpoints with their editor, or the requests they answered. */
+    let view = $state<View>(window.location.hash === REQUESTS_FRAGMENT ? 'requests' : 'endpoints');
 
     /** The id of the endpoint open in the editor. `null` is a new endpoint. */
     let selectedId = $state<number | null>(selectionInAddress());
@@ -32,9 +41,10 @@
 
     onMount(refresh);
 
-    // The open endpoint is kept in the address, so a reload or a shared link comes back to it.
+    // The open view and endpoint are kept in the address, so a reload or a shared link comes back to them.
     $effect(() => {
-        const fragment = selectedId === null ? '' : `${SELECTION_PREFIX}${selectedId}`;
+        const selection = selectedId === null ? '' : `${SELECTION_PREFIX}${selectedId}`;
+        const fragment = view === 'requests' ? REQUESTS_FRAGMENT : selection;
 
         if (window.location.hash !== fragment) {
             history.replaceState(null, '', fragment || window.location.pathname);
@@ -46,6 +56,11 @@
         const id = Number(fragment.slice(SELECTION_PREFIX.length));
 
         return fragment.startsWith(SELECTION_PREFIX) && Number.isInteger(id) ? id : null;
+    }
+
+    function open(id: number | null) {
+        selectedId = id;
+        view = 'endpoints';
     }
 
     function notify(kind: NoticeKind, message: string) {
@@ -184,6 +199,18 @@
                 </button>
             </span>
         </div>
+        <div class="segmented view-switch" role="group" aria-label="What to show">
+            {#each VIEWS as choice}
+                <button
+                    type="button"
+                    class:active={view === choice}
+                    aria-pressed={view === choice}
+                    onclick={() => (view = choice)}
+                >
+                    {VIEW_LABELS[choice]}
+                </button>
+            {/each}
+        </div>
         <div class="top-actions">
             <ThemePicker />
             <input
@@ -201,7 +228,7 @@
             >
                 Import file
             </button>
-            <button class="btn-primary" type="button" onclick={() => (selectedId = null)}>+ New endpoint</button>
+            <button class="btn-primary" type="button" onclick={() => open(null)}>+ New endpoint</button>
         </div>
     </header>
 
@@ -212,21 +239,25 @@
     </div>
 
     <main>
-        <EndpointNav {endpoints} {selectedId} {loading} onselect={(id) => (selectedId = id)} />
+        {#if view === 'requests'}
+            <RequestLog {endpoints} onopen={open} onerror={(reason) => notify('error', reason)} />
+        {:else}
+            <EndpointNav {endpoints} {selectedId} {loading} onselect={(id) => (selectedId = id)} />
 
-        <!-- Each endpoint gets a fresh editor and a fresh panel, so nothing leaks between them. -->
-        {#key `${selected?.id ?? ''}#${revision}`}
-            <div class="workspace">
-                <EndpointEditor
-                    endpoint={selected}
-                    {endpoints}
-                    onsave={save}
-                    ondelete={remove}
-                    oninvalid={(reason) => notify('error', reason)}
-                />
-                <TryIt endpoint={selected} />
-            </div>
-        {/key}
+            <!-- Each endpoint gets a fresh editor and a fresh panel, so nothing leaks between them. -->
+            {#key `${selected?.id ?? ''}#${revision}`}
+                <div class="workspace">
+                    <EndpointEditor
+                        endpoint={selected}
+                        {endpoints}
+                        onsave={save}
+                        ondelete={remove}
+                        oninvalid={(reason) => notify('error', reason)}
+                    />
+                    <TryIt endpoint={selected} />
+                </div>
+            {/key}
+        {/if}
     </main>
 
     <footer>

@@ -40,7 +40,8 @@ Two things to know before you start:
 9. [List, change and delete endpoints](#9-list-change-and-delete-endpoints)
 10. [Start with your mocks already loaded](#10-start-with-your-mocks-already-loaded)
 11. [Keep your endpoints across restarts](#11-keep-your-endpoints-across-restarts)
-12. [Reference](#reference)
+12. [See the requests your app made](#12-see-the-requests-your-app-made)
+13. [Reference](#reference)
 
 ## 1. Start the server
 
@@ -961,6 +962,75 @@ volumes:
 
 A volume can change its mount point at any time: nothing in it has to change, as long as `DATA_DIR` follows.
 
+## 12. See the requests your app made
+
+The server keeps the last 200 requests your mocks answered, with what was sent and what was answered. Open the dashboard and choose **Requests** at the top to see them: one row per request with the time, the method, the path, the status, how long the server took and the endpoint that answered. Search by path, filter by method or by status class, sort by any column, and click a row to read the headers and the bodies. The list updates by itself every two seconds until you press **Pause**.
+
+A request nothing answered is listed too, with its `404`, which is the quickest way to find a path your app calls and you have not mocked yet.
+
+The same list is available without the dashboard:
+
+```bash
+curl http://localhost:3001/logs
+```
+
+```json
+{
+  "capacity": 200,
+  "lastId": 1,
+  "entries": [
+    {
+      "id": 1,
+      "time": 1765238400000,
+      "method": "POST",
+      "path": "/api/users",
+      "query": "notify=true",
+      "status": 201,
+      "durationMicros": 4,
+      "endpoint": { "id": 2, "type": "REST" },
+      "request": {
+        "headers": { "content-type": "application/json" },
+        "body": { "size": 14, "truncated": false, "text": "{\"name\":\"Ada\"}" }
+      },
+      "response": {
+        "contentType": "application/json",
+        "body": { "size": 16, "truncated": false, "text": "{\"created\":true}" }
+      }
+    }
+  ]
+}
+```
+
+Entries come newest first. `time` is in milliseconds since the Unix epoch, and `durationMicros` is the time the server spent on the request, the delay of the endpoint included. `endpoint` is `null` when no endpoint matched.
+
+| Request | What it does |
+|---|---|
+| `GET /logs` | Lists every request the log holds |
+| `GET /logs?after=<id>` | Lists only the requests newer than the entry with that id, for a client that polls |
+| `DELETE /logs` | Empties the log. Ids go on from where they were |
+
+### What is kept and what is not
+
+- Only requests to your mocks, including the ones the server refused. Calls to the dashboard and to the admin API (`/register`, `/list`, `/logs` and the others) are not listed.
+- Up to 64 KB of each body. A longer one is cut, `size` still gives its full length and `truncated` is `true`. A body that is not text has `"text": null`.
+- A body the server refused for its size (`413`) is not read, so it is not shown.
+- The values of the `Authorization`, `Proxy-Authorization` and `Cookie` headers, and of the `access_token` query parameter, are replaced by `<redacted>` before the entry is stored.
+- A WebSocket connection is one entry, for the request that opened it: `101` when the client got in, or the refusal. The messages of the connection are not listed.
+- Nothing is written to disk. The log starts empty when the server starts.
+
+Request and response bodies are visible to anyone who can open the dashboard, like everything else on it. Do not expose the port of a mock server that receives real data.
+
+### Keep more, fewer or none
+
+Pass `--request-log` with the number of requests to keep, up to 10000, or set the `REQUEST_LOG` environment variable. The argument wins when both are given.
+
+```bash
+./mockiapi-linux-amd64 --request-log 1000
+REQUEST_LOG=1000 ./mockiapi-linux-amd64
+```
+
+`--request-log 0` turns the log off: nothing is kept, and `GET /logs` answers `{"capacity":0,"lastId":0,"entries":[]}`. With the defaults the log holds about 25 MB at the very most, when every one of the 200 requests carries two bodies of 64 KB or more. Bodies under that size are shared with the request and with the stored response, not copied.
+
 ## Reference
 
 ### Registration fields
@@ -987,7 +1057,7 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 
 ### Reserved paths
 
-`POST /register`, `POST /import`, `GET /list`, `GET /content/...` and `DELETE /delete/...` belong to the server, and so do the dashboard's own files (`/`, `/assets/...`). They are matched before the mocks, so a mock registered on one of them is never reached.
+`POST /register`, `POST /import`, `GET /list`, `GET /content/...`, `DELETE /delete/...`, `GET /logs` and `DELETE /logs` belong to the server, and so do the dashboard's own files (`/`, `/assets/...`). They are matched before the mocks, so a mock registered on one of them is never reached.
 
 ### Answers the server gives on its own
 
@@ -1005,6 +1075,8 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 | 503 | `Too many open connections` | A WebSocket endpoint already holds as many clients as its script allows |
 
 ### Logs
+
+This is the log the process writes to its output. The requests the dashboard shows are another thing, described in [See the requests your app made](#12-see-the-requests-your-app-made).
 
 Logging is off unless the `RUST_LOG` environment variable is set. With `RUST_LOG=info`, the server writes one line per request with the client address, method, path, status, time taken and headers. The values of the `Authorization`, `Proxy-Authorization` and `Cookie` headers are replaced by `<redacted>`, so the log never holds credentials.
 

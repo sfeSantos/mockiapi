@@ -1,4 +1,4 @@
-import type { Endpoint, ImportResult } from './types';
+import type { Endpoint, ImportResult, RequestListing } from './types';
 
 export async function listEndpoints(): Promise<Endpoint[]> {
     const response = await fetch('/list');
@@ -51,6 +51,25 @@ export async function deleteEndpoint(id: number): Promise<void> {
 
     if (!response.ok) {
         throw new Error('Failed to delete endpoint');
+    }
+}
+
+/** The requests the mocks answered, or only those newer than the entry with the id `after`. */
+export async function listRequests(after?: number): Promise<RequestListing> {
+    const response = await fetch(after === undefined ? '/logs' : `/logs?after=${after}`);
+
+    if (!response.ok) {
+        throw new Error('Failed to load the requests');
+    }
+
+    return response.json();
+}
+
+export async function clearRequests(): Promise<void> {
+    const response = await fetch('/logs', { method: 'DELETE' });
+
+    if (!response.ok) {
+        throw new Error('Failed to clear the requests');
     }
 }
 

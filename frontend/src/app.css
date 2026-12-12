@@ -1037,3 +1037,170 @@ pre {
   color: var(--accent);
   font-weight: 700;
 }
+
+/* Requests: what the mocks were asked and what they answered */
+
+.view-switch button {
+  min-height: 36px;
+  font-size: 13px;
+}
+
+.request-log {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+}
+
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.log-toolbar .nav-search {
+  flex: 1 1 240px;
+  width: auto;
+}
+
+.log-toolbar select {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 40px;
+}
+
+.log-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--panel);
+}
+
+.request-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.request-table th,
+.request-table td {
+  padding: 6px 12px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.request-table thead th {
+  border-bottom: 1px solid var(--border);
+  background-color: var(--deep);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.request-table thead button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.request-table th[aria-sort='ascending'] button,
+.request-table th[aria-sort='descending'] button {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.request-table .entry {
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.request-table tbody .entry:first-child {
+  border-top: 0;
+}
+
+.request-table .entry:hover,
+.request-table .entry.open {
+  background-color: var(--deep);
+}
+
+.request-table .col-time,
+.request-table .col-duration {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.request-table .col-duration {
+  color: var(--muted);
+}
+
+/* The path takes what the other columns leave, and is cut when it does not fit. */
+.request-table .col-path {
+  width: 100%;
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.request-table .status-pill {
+  margin-left: 0;
+}
+
+.row-toggle,
+.request-table .link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.request-table .link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.request-table .detail td {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  background-color: var(--background);
+  white-space: normal;
+}
+
+.exchange {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.headers {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.headers dt {
+  color: var(--muted);
+}
+
+.headers dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

@@ -9,6 +9,7 @@ use warp::{Filter, Rejection, Reply};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::grpc::GrpcMockResponse;
 use mockiapi::models::{AuthData, Endpoint, Endpoints, GraphQlMock, MockBody, OperationTemplates, RateLimit};
+use mockiapi::request_log::RequestLog;
 use mockiapi::routes::mock_routes;
 
 /// Small enough for a test to go over it, and above every body the other tests send.
@@ -67,7 +68,7 @@ fn routes_with_registry(
         endpoints.insert(path.to_string(), endpoint, None);
     }
 
-    mock_routes(endpoints, registry, BODY_LIMIT)
+    mock_routes(endpoints, registry, BODY_LIMIT, RequestLog::off())
 }
 
 fn routes(
