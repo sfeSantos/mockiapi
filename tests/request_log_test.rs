@@ -12,7 +12,7 @@ use warp::{Filter, Reply};
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::{AuthData, Endpoint, Endpoints, MockBody, WebSocketScript};
 use mockiapi::request_log::{RequestLog, BODY_LIMIT};
-use mockiapi::routes::{admin_routes, dashboard_routes, log_routes, mock_routes, websocket_routes};
+use mockiapi::routes::{admin_routes, dashboard_routes, log_routes, mock_routes, websocket_routes, AllowedHosts};
 
 /// Above every body these tests send but one.
 const REQUEST_BODY_LIMIT: u64 = 1024 * 1024;
@@ -61,8 +61,8 @@ fn endpoints() -> Endpoints {
 fn routes(endpoints: Endpoints, log: RequestLog) -> BoxedFilter<(Response,)> {
     let registry = Arc::new(GrpcRegistry::new());
 
-    admin_routes(endpoints.clone(), Arc::clone(&registry))
-        .or(log_routes(log.clone()))
+    admin_routes(endpoints.clone(), Arc::clone(&registry), AllowedHosts::default())
+        .or(log_routes(log.clone(), AllowedHosts::default()))
         .or(dashboard_routes())
         .or(websocket_routes(endpoints.clone(), log.clone()))
         .or(mock_routes(endpoints, registry, REQUEST_BODY_LIMIT, log))

@@ -7,7 +7,7 @@ use mockiapi::config::DEFAULT_BODY_LIMIT;
 use mockiapi::middlewares::grpc_registry::GrpcRegistry;
 use mockiapi::models::Endpoints;
 use mockiapi::request_log::RequestLog;
-use mockiapi::routes::{admin_routes, mock_routes};
+use mockiapi::routes::{admin_routes, mock_routes, AllowedHosts};
 use mockiapi::routing::Route;
 use serde_json::Value;
 
@@ -27,7 +27,7 @@ fn only(endpoints: &Endpoints, path: &str) -> Arc<Route> {
 }
 
 fn admin(endpoints: Endpoints) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
-    admin_routes(endpoints, Arc::new(GrpcRegistry::new()))
+    admin_routes(endpoints, Arc::new(GrpcRegistry::new()), AllowedHosts::default())
 }
 
 async fn delete(
@@ -144,7 +144,7 @@ async fn test_delete_removes_the_endpoint_and_its_uploaded_file() {
 #[tokio::test]
 async fn test_delete_removes_the_grpc_mocks_of_the_endpoint() {
     let registry = Arc::new(GrpcRegistry::new());
-    let filter = admin_routes(new_endpoints(), Arc::clone(&registry));
+    let filter = admin_routes(new_endpoints(), Arc::clone(&registry), AllowedHosts::default());
 
     register(
         &filter,
@@ -169,7 +169,7 @@ async fn test_delete_removes_the_grpc_mocks_of_the_endpoint() {
 fn admin_and_mocks(endpoints: Endpoints) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
     let registry = Arc::new(GrpcRegistry::new());
 
-    admin_routes(endpoints.clone(), Arc::clone(&registry)).or(mock_routes(endpoints, registry, DEFAULT_BODY_LIMIT, RequestLog::off()))
+    admin_routes(endpoints.clone(), Arc::clone(&registry), AllowedHosts::default()).or(mock_routes(endpoints, registry, DEFAULT_BODY_LIMIT, RequestLog::off()))
 }
 
 async fn register_grpc(

@@ -15,9 +15,9 @@ use mockiapi::routes::{admin_routes, dashboard_routes, log_routes, mock_routes, 
 
 #[tokio::main]
 async fn main() {
-    let (port, mocks_file, data_dir, persist, body_limit, request_log) = match config::parse(std::env::args().skip(1), Environment::read()) {
-        Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log }) => {
-            (port, mocks, data_dir, persist, body_limit, request_log)
+    let (port, mocks_file, data_dir, persist, body_limit, request_log, allowed_hosts) = match config::parse(std::env::args().skip(1), Environment::read()) {
+        Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log, allowed_hosts }) => {
+            (port, mocks, data_dir, persist, body_limit, request_log, allowed_hosts)
         }
         Ok(Command::Help) => {
             println!("{USAGE}");
@@ -46,13 +46,16 @@ async fn main() {
     }
 
     let log = RequestLog::new(request_log);
-    let routes = admin_routes(endpoints.clone(), Arc::clone(&registry))
-        .or(log_routes(log.clone()))
+    // Any website may call the mocks, and only them: the app under test has its own origin.
+    // The WebSocket routes come first because the mocks answer everything, and an upgrade has
+    // to be seen before that.
+    let mocked = websocket_routes(endpoints.clone(), log.clone())
+        .or(mock_routes(endpoints.clone(), Arc::clone(&registry), body_limit, log.clone()))
+        .with(warp::cors().allow_any_origin());
+    let routes = admin_routes(endpoints, registry, allowed_hosts.clone())
+        .or(log_routes(log, allowed_hosts))
         .or(dashboard_routes())
-        // Before the mocks, which answer everything: an upgrade has to be seen first.
-        .or(websocket_routes(endpoints.clone(), log.clone()))
-        .or(mock_routes(endpoints, registry, body_limit, log))
-        .with(warp::cors().allow_any_origin())
+        .or(mocked)
         .with(access_log());
 
     let address = SocketAddr::from(([0, 0, 0, 0], port));
