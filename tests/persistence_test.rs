@@ -10,7 +10,7 @@ use mockiapi::mocks;
 use mockiapi::models::Endpoints;
 use mockiapi::persistence::{self, PersistenceError, Restored, ENDPOINTS_FILE};
 use mockiapi::request_log::RequestLog;
-use mockiapi::routes::{admin_routes, mock_routes};
+use mockiapi::routes::{admin_routes, mock_routes, AllowedHosts};
 
 const BOUNDARY: &str = "mockiapi-test-boundary";
 const GRAPHQL_MOCK: &str = r#"{ "query": { "getUser": { "data": { "id": "123", "name": "John Doe" } } } }"#;
@@ -55,7 +55,7 @@ impl Server {
     }
 
     fn routes(&self) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static {
-        admin_routes(self.endpoints.clone(), Arc::clone(&self.registry))
+        admin_routes(self.endpoints.clone(), Arc::clone(&self.registry), AllowedHosts::default())
             .or(mock_routes(self.endpoints.clone(), Arc::clone(&self.registry), DEFAULT_BODY_LIMIT, RequestLog::off()))
     }
 

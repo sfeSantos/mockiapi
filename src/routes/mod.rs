@@ -9,10 +9,12 @@ use crate::models::{Endpoints, MockError};
 use crate::routes::body::read_limited;
 use crate::request_log::RequestLog;
 use crate::routes::dynamic_response::{serve_dynamic_response, Mocks};
+use crate::routes::guard::{answer_refused, own_requests};
 use crate::routes::endpoints::{delete_endpoint, endpoint_content, list_endpoint, register_endpoint};
 use crate::routes::import::import_mocks;
 
 mod body;
+mod guard;
 pub mod endpoints;
 pub mod import;
 pub mod dashboard;
@@ -21,43 +23,57 @@ pub mod logs;
 pub mod websocket;
 
 pub use dashboard::dashboard_routes;
+pub use guard::{AllowedHosts, InvalidHost};
 pub use logs::log_routes;
 pub use websocket::websocket_routes;
 
 const MAX_UPLOAD_BYTES: u64 = 5_000_000;
 
 /// Routes the dashboard uses to register, import, list, read and delete mock endpoints.
+///
+/// A request another website sent is answered with `403`: see [`AllowedHosts`].
 pub fn admin_routes(
     endpoints: Endpoints,
     grpc_registry: Arc<GrpcRegistry>,
+    hosts: AllowedHosts,
 ) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone {
     let register = warp::post()
         .and(warp::path!("register"))
+        .and(own_requests(hosts.clone()))
         .and(warp::multipart::form().max_length(MAX_UPLOAD_BYTES))
         .and(with(endpoints.clone()))
         .and(with(Arc::clone(&grpc_registry)))
         .then(register_endpoint);
     let import = warp::post()
         .and(warp::path!("import"))
+        .and(own_requests(hosts.clone()))
         .and(warp::multipart::form().max_length(MAX_UPLOAD_BYTES))
         .and(with(endpoints.clone()))
         .and(with(Arc::clone(&grpc_registry)))
         .then(import_mocks);
     let list = warp::get()
         .and(warp::path!("list"))
+        .and(own_requests(hosts.clone()))
         .and(with(endpoints.clone()))
         .then(list_endpoint);
     let content = warp::get()
         .and(warp::path!("content" / String))
+        .and(own_requests(hosts.clone()))
         .and(with(endpoints.clone()))
         .then(endpoint_content);
     let delete = warp::delete()
         .and(warp::path!("delete" / String))
+        .and(own_requests(hosts))
         .and(with(endpoints))
         .and(with(grpc_registry))
         .then(delete_endpoint);
 
-    register.or(import).or(list).or(content).or(delete)
+    register
+        .or(import)
+        .or(list)
+        .or(content)
+        .or(delete)
+        .recover(answer_refused)
 }
 
 /// Catch-all filter that answers every registered mock endpoint.

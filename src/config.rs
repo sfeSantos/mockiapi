@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use crate::request_log::{DEFAULT_CAPACITY, MAX_CAPACITY};
+use crate::routes::{AllowedHosts, InvalidHost};
 
 pub const DEFAULT_PORT: u16 = 3001;
 
@@ -17,6 +18,10 @@ pub const BODY_LIMIT_VARIABLE: &str = "BODY_LIMIT";
 /// `--request-log` is not given.
 pub const REQUEST_LOG_VARIABLE: &str = "REQUEST_LOG";
 
+/// Name of the environment variable that lists the host names of the dashboard when
+/// `--allowed-hosts` is not given.
+pub const ALLOWED_HOSTS_VARIABLE: &str = "ALLOWED_HOSTS";
+
 /// Name of the environment variable that names the mocks file when `--mocks` is not given.
 pub const MOCKS_VARIABLE: &str = "MOCKS";
 
@@ -32,7 +37,7 @@ pub const NO_PERSIST_VARIABLE: &str = "NO_PERSIST";
 
 pub const USAGE: &str = "\
 Usage: mockiapi [--port <PORT>] [--body-limit <BYTES>] [--mocks <FILE>] [--data-dir <DIR>]
-                [--no-persist] [--request-log <COUNT>]
+                [--no-persist] [--request-log <COUNT>] [--allowed-hosts <HOSTS>]
 
 Options:
   -p, --port <PORT>         Port to listen on. Defaults to the PORT environment variable, then
@@ -51,6 +56,10 @@ Options:
       --request-log <COUNT> How many of the last requests to the mocks the dashboard can show,
                             up to 10000. 0 keeps none. Defaults to the REQUEST_LOG environment
                             variable, then 200.
+      --allowed-hosts <HOSTS>
+                            Domains the dashboard and the admin API may be used on, separated by
+                            commas. localhost, IP addresses and names without a dot always work.
+                            Defaults to the ALLOWED_HOSTS environment variable.
   -h, --help                Print this help.";
 
 /// What the command line asked for.
@@ -68,6 +77,8 @@ pub enum Command {
         body_limit: u64,
         /// How many of the last requests to the mocks are kept. Zero keeps none.
         request_log: usize,
+        /// The domains the dashboard may be opened on.
+        allowed_hosts: AllowedHosts,
     },
     Help,
 }
@@ -78,6 +89,7 @@ pub struct Environment {
     pub port: Option<String>,
     pub body_limit: Option<String>,
     pub request_log: Option<String>,
+    pub allowed_hosts: Option<String>,
     pub mocks: Option<String>,
     pub data_dir: Option<String>,
     pub no_persist: Option<String>,
@@ -89,6 +101,7 @@ impl Environment {
             port: std::env::var(PORT_VARIABLE).ok(),
             body_limit: std::env::var(BODY_LIMIT_VARIABLE).ok(),
             request_log: std::env::var(REQUEST_LOG_VARIABLE).ok(),
+            allowed_hosts: std::env::var(ALLOWED_HOSTS_VARIABLE).ok(),
             mocks: std::env::var(MOCKS_VARIABLE).ok(),
             data_dir: std::env::var(DATA_DIR_VARIABLE).ok(),
             no_persist: std::env::var(NO_PERSIST_VARIABLE).ok(),
@@ -111,6 +124,10 @@ pub enum ConfigError {
     InvalidRequestLog(String),
     /// `--request-log` came last, with nothing after it.
     MissingRequestLogValue,
+    /// A value given for the allowed hosts is not a host name.
+    InvalidAllowedHost(String),
+    /// `--allowed-hosts` came last, with nothing after it.
+    MissingAllowedHostsValue,
     /// `--mocks` came last, with nothing after it.
     MissingMocksValue,
     /// `--data-dir` came last, with nothing after it.
@@ -139,6 +156,12 @@ impl fmt::Display for ConfigError {
             ConfigError::MissingRequestLogValue => {
                 write!(formatter, "--request-log needs a number of requests, for example --request-log 500")
             }
+            ConfigError::InvalidAllowedHost(value) => {
+                write!(formatter, "'{value}' is not a host name: leave out the scheme and the port, for example mocks.example.com")
+            }
+            ConfigError::MissingAllowedHostsValue => {
+                write!(formatter, "--allowed-hosts needs a host name, for example --allowed-hosts mocks.example.com")
+            }
             ConfigError::MissingMocksValue => {
                 write!(formatter, "--mocks needs a file, for example --mocks mocks.yaml")
             }
@@ -163,6 +186,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
     let mut requested_port = None;
     let mut requested_body_limit = None;
     let mut requested_request_log = None;
+    let mut requested_allowed_hosts = None;
     let mut requested_mocks = None;
     let mut requested_data_dir = None;
     let mut no_persist = false;
@@ -179,6 +203,9 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
             "--request-log" => {
                 requested_request_log = Some(arguments.next().ok_or(ConfigError::MissingRequestLogValue)?);
             }
+            "--allowed-hosts" => {
+                requested_allowed_hosts = Some(arguments.next().ok_or(ConfigError::MissingAllowedHostsValue)?);
+            }
             "-m" | "--mocks" => {
                 requested_mocks = Some(arguments.next().ok_or(ConfigError::MissingMocksValue)?);
             }
@@ -193,6 +220,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
                     requested_body_limit = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--request-log=") {
                     requested_request_log = Some(value.to_string());
+                } else if let Some(value) = other.strip_prefix("--allowed-hosts=") {
+                    requested_allowed_hosts = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--mocks=") {
                     requested_mocks = Some(value.to_string());
                 } else if let Some(value) = other.strip_prefix("--data-dir=") {
@@ -219,6 +248,11 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .map(|value| parse_request_log(&value))
         .transpose()?
         .unwrap_or(DEFAULT_CAPACITY);
+    let allowed_hosts = requested_allowed_hosts
+        .or(environment.allowed_hosts)
+        .unwrap_or_default()
+        .parse::<AllowedHosts>()
+        .map_err(|InvalidHost(name)| ConfigError::InvalidAllowedHost(name))?;
     let mocks = requested_mocks
         .or(environment.mocks)
         .filter(|value| !value.trim().is_empty())
@@ -230,7 +264,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>, environment: Environme
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
     let persist = !(no_persist || parse_no_persist(environment.no_persist.as_deref().unwrap_or_default())?);
 
-    Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log })
+    Ok(Command::Serve { port, mocks, data_dir, persist, body_limit, request_log, allowed_hosts })
 }
 
 /// Reads the variable that stands for `--no-persist`. Empty counts as not set.
@@ -320,6 +354,7 @@ mod tests {
             persist,
             body_limit: DEFAULT_BODY_LIMIT,
             request_log: DEFAULT_CAPACITY,
+            allowed_hosts: AllowedHosts::default(),
         })
     }
 
@@ -344,6 +379,7 @@ mod tests {
             persist: true,
             body_limit,
             request_log: DEFAULT_CAPACITY,
+            allowed_hosts: AllowedHosts::default(),
         })
     }
 
@@ -424,6 +460,7 @@ mod tests {
             persist: true,
             body_limit: DEFAULT_BODY_LIMIT,
             request_log,
+            allowed_hosts: AllowedHosts::default(),
         })
     }
 
@@ -594,5 +631,35 @@ mod tests {
     fn help_is_answered_before_anything_else_is_checked() {
         assert_eq!(parsed(&["--help"], Some("abc")), Ok(Command::Help));
         assert_eq!(parsed(&["-h"], None), Ok(Command::Help));
+    }
+
+    fn allowed_hosts(arguments: &[&str], variable: Option<&str>) -> Result<AllowedHosts, ConfigError> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.to_string());
+        let environment = Environment { allowed_hosts: variable.map(str::to_string), ..Environment::default() };
+
+        match parse(arguments, environment)? {
+            Command::Serve { allowed_hosts, .. } => Ok(allowed_hosts),
+            Command::Help => panic!("help was not asked for"),
+        }
+    }
+
+    #[test]
+    fn reads_the_allowed_hosts_from_the_argument_and_the_variable() {
+        let expected = Ok("mocks.example.com".parse().unwrap());
+
+        assert_eq!(allowed_hosts(&[], None), Ok(AllowedHosts::default()));
+        assert_eq!(allowed_hosts(&["--allowed-hosts", "mocks.example.com"], None), expected);
+        assert_eq!(allowed_hosts(&["--allowed-hosts=mocks.example.com"], Some("other.test")), expected);
+        assert_eq!(allowed_hosts(&[], Some("mocks.example.com")), expected);
+    }
+
+    #[test]
+    fn refuses_allowed_hosts_that_are_not_host_names() {
+        let refused = Err(ConfigError::InvalidAllowedHost("http://example.com".to_string()));
+
+        assert_eq!(allowed_hosts(&["--allowed-hosts", "http://example.com"], None), refused);
+        assert_eq!(allowed_hosts(&["--allowed-hosts"], None), Err(ConfigError::MissingAllowedHostsValue));
     }
 }

@@ -5,6 +5,7 @@ use serde::Serialize;
 use warp::http::{Response, StatusCode};
 use warp::{Filter, Rejection};
 use crate::request_log::{Entry, RequestLog};
+use crate::routes::guard::{answer_refused, own_requests, AllowedHosts};
 use crate::routes::{raw_query, with};
 use crate::utils::{json_response, text_response};
 
@@ -12,18 +13,28 @@ use crate::utils::{json_response, text_response};
 const AFTER: &str = "after";
 
 /// `GET /logs` lists the requests the mocks answered and `DELETE /logs` forgets them.
-pub fn log_routes(log: RequestLog) -> impl Filter<Extract = (Response<Bytes>,), Error = Rejection> + Clone {
+///
+/// A request another website sent is answered with `403`: see [`AllowedHosts`].
+pub fn log_routes(
+    log: RequestLog,
+    hosts: AllowedHosts,
+) -> impl Filter<Extract = (Response<Bytes>,), Error = Rejection> + Clone {
     let list = warp::get()
         .and(warp::path!("logs"))
+        .and(own_requests(hosts.clone()))
         .and(raw_query())
         .and(with(log.clone()))
         .map(list_requests);
     let clear = warp::delete()
         .and(warp::path!("logs"))
+        .and(own_requests(hosts))
         .and(with(log))
         .map(clear_requests);
 
-    list.or(clear).unify()
+    list.or(clear)
+        .unify()
+        .recover(answer_refused)
+        .unify()
 }
 
 /// What `GET /logs` answers. A capacity of zero says the log is off.

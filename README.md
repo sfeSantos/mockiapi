@@ -116,6 +116,21 @@ BODY_LIMIT=1048576 ./mockiapi-linux-amd64
 
 The value is a plain number of bytes, with no unit. The limit covers every mock endpoint, whether the body declares its length or is sent in chunks. Registering and importing through `/register` and `/import` have their own limit of 5 MB, which this option does not change.
 
+### Open the dashboard on a domain of your own
+
+The server has no login, so it refuses calls to the dashboard's API (`/register`, `/import`, `/list`, `/content`, `/delete` and `/logs`) that come from another website. Without that check, any page open in your browser could change your mocks or read the request log. The refusal is `403`.
+
+On `localhost`, on an IP address and on a name without a dot, such as a Docker Compose service, there is nothing to set. If you reach the server through a domain, `host.docker.internal` included, list it with `--allowed-hosts` or the `ALLOWED_HOSTS` environment variable, separated by commas and without scheme or port. The argument wins when both are given.
+
+```bash
+./mockiapi-linux-amd64 --allowed-hosts mocks.example.com,host.docker.internal
+ALLOWED_HOSTS=mocks.example.com ./mockiapi-linux-amd64
+```
+
+A page served from a listed host may use the API too, on any port. The mocks themselves are not affected: they answer every website on every host.
+
+This is not a login. The server listens on every network interface, and anyone who can reach the port can use the dashboard, so keep it on a network you trust.
+
 ### Check that it is running
 
 The server prints:
@@ -1067,6 +1082,7 @@ A form the server refuses gets `400` with the reason as a JSON string, for examp
 | 400 | `Invalid gRPC request` | The gRPC body has no `service` or `rpc` |
 | 400 | `Request body could not be read` | The request body stopped arriving before its end |
 | 401 | `Unauthorized` | Missing or wrong `Authorization` header, or `access_token` for a WebSocket endpoint |
+| 403 | `this request came from another website, ...` | A call to the dashboard's API came from another website, or through a domain that is not in [`--allowed-hosts`](#open-the-dashboard-on-a-domain-of-your-own) |
 | 404 | `Resource not found` | No endpoint matches the path |
 | 405 | `Method not allowed` | The path is registered, but no endpoint of it answers this method |
 | 413 | `Request body too large` | The request body is over the [body limit](#limit-the-size-of-a-request-body) |

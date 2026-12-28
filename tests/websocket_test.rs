@@ -18,7 +18,7 @@ use mockiapi::mocks;
 use mockiapi::models::{AuthData, Endpoint, Endpoints, MockBody, WebSocketScript};
 use mockiapi::persistence::{self, ENDPOINTS_FILE};
 use mockiapi::request_log::RequestLog;
-use mockiapi::routes::{admin_routes, mock_routes, websocket_routes};
+use mockiapi::routes::{admin_routes, mock_routes, websocket_routes, AllowedHosts};
 
 const BOUNDARY: &str = "mockiapi-test-boundary";
 
@@ -44,7 +44,7 @@ fn data_dir(test: &str) -> PathBuf {
 fn routes(endpoints: &Endpoints) -> impl Filter<Extract = (impl Reply,), Error = Rejection> + Clone + 'static {
     let registry = Arc::new(GrpcRegistry::new());
 
-    admin_routes(endpoints.clone(), Arc::clone(&registry))
+    admin_routes(endpoints.clone(), Arc::clone(&registry), AllowedHosts::default())
         .or(websocket_routes(endpoints.clone(), RequestLog::off()))
         .or(mock_routes(endpoints.clone(), registry, DEFAULT_BODY_LIMIT, RequestLog::off()))
 }
